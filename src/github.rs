@@ -23,6 +23,7 @@ baseRefName headRefName labels(first:20){nodes{name}} \
 comments(last:30){nodes{createdAt author{login}}} \
 reviewRequests(first:20){nodes{requestedReviewer{__typename ... on Team{slug} ... on User{login}}}} author{login} repository{name} \
 headRef{target{... on Commit{committedDate statusCheckRollup{state}}}} \
+recent: reviews(last:50){nodes{state submittedAt author{login __typename} commit{oid}}} \
 viewerLatestReview{state submittedAt author{login __typename} commit{oid}} \
 latestReviews(first:30){nodes{state submittedAt author{login __typename} commit{oid}}} \
 opinions: reviews(last:40, states:[APPROVED,CHANGES_REQUESTED,DISMISSED]){nodes{state author{login __typename} commit{oid}}} \
@@ -148,6 +149,7 @@ struct Node {
     repository: Repo,
     head_ref: Option<HeadRef>,
     latest_reviews: Nodes<ReviewNode>,
+    recent: Nodes<ReviewNode>,
     viewer_latest_review: Option<ReviewNode>,
     review_threads: Nodes<Thread>,
 }
@@ -162,6 +164,21 @@ fn review_of(r: ReviewNode) -> Review {
         submitted_at: r.submitted_at.unwrap_or_default(),
         ..Review::default()
     }
+}
+
+/// The newest posted review of each author, in the order the authors first appear. `latestReviews`
+/// leaves out some people, such as a reviewer whose earlier review asked for changes, so the
+/// recent reviews and the viewer's latest are read next to it.
+fn latest_per_author(all: impl Iterator<Item = Review>) -> Vec<Review> {
+    let mut out: Vec<Review> = Vec::new();
+    for r in all.filter(|r| r.state != "PENDING") {
+        match out.iter_mut().find(|o| o.author == r.author) {
+            Some(o) if r.submitted_at >= o.submitted_at => *o = r,
+            Some(_) => {}
+            None => out.push(r),
+        }
+    }
+    out
 }
 
 fn requested(requests: &Nodes<RequestNode>, kind: &str) -> Vec<String> {
@@ -202,18 +219,14 @@ impl Node {
             .collect();
         standing.retain(|r| r.state == "CHANGES_REQUESTED");
         let head = self.head_ref.unwrap_or_default().target;
-        let mut reviews: Vec<Review> = self
-            .latest_reviews
-            .nodes
-            .into_iter()
-            .map(review_of)
-            .collect();
-        // `latestReviews` can leave out the viewer's own comment review, so the viewer's latest is read apart.
-        if let Some(mine) = self.viewer_latest_review.filter(|r| r.state != "PENDING") {
-            let mine = review_of(mine);
-            reviews.retain(|r| r.author != mine.author);
-            reviews.push(mine);
-        }
+        let reviews = latest_per_author(
+            self.latest_reviews
+                .nodes
+                .into_iter()
+                .chain(self.recent.nodes)
+                .chain(self.viewer_latest_review)
+                .map(review_of),
+        );
         Pr {
             forge: Forge::Github,
             head_committed_at: head.committed_date,
@@ -826,6 +839,25 @@ mod fetch_tests {
         assert_eq!((replaced.len(), replaced[0].commit.as_str()), (1, "newer"));
         let draft = both("PENDING", "draft");
         assert_eq!((draft.len(), draft[0].commit.as_str()), (1, "older"));
+    }
+
+    #[test]
+    fn a_reviewer_latest_reviews_leaves_out_is_found_in_the_recent_reviews() {
+        let node: Node = serde_json::from_str(
+            r#"{"number":4,"latestReviews":{"nodes":[
+                  {"state":"COMMENTED","submittedAt":"2026-11-24T10:00:00Z","author":{"login":"ana"},"commit":{"oid":"h"}}]},
+                "recent":{"nodes":[
+                  {"state":"CHANGES_REQUESTED","submittedAt":"2026-11-24T01:00:00Z","author":{"login":"ben"},"commit":{"oid":"old"}},
+                  {"state":"COMMENTED","submittedAt":"2026-11-24T22:00:00Z","author":{"login":"ben"},"commit":{"oid":"h"}},
+                  {"state":"PENDING","submittedAt":null,"author":{"login":"ben"},"commit":{"oid":"draft"}}]}}"#,
+        )
+        .unwrap();
+        let reviews = node.into_pr().reviews;
+        let got: Vec<_> = reviews
+            .iter()
+            .map(|r| (r.author.as_str(), r.commit.as_str()))
+            .collect();
+        assert_eq!(got, [("ana", "h"), ("ben", "h")]);
     }
 
     #[test]
