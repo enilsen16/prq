@@ -1,22 +1,54 @@
 use serde::Serialize;
 
+/// Where a pull request lives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Forge {
+    #[default]
+    Github,
+    Bitbucket,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Review {
     pub author: String,
+    /// A stable account ID, for forges whose display names are not unique. Empty on GitHub.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub author_id: String,
     pub state: String,
     pub commit: String,
     /// True for GitHub App reviewers. Agents that post from a person's account are not bots here.
     pub bot: bool,
 }
 
+/// Compares a person to the viewer by account ID when the forge gives one, else by name.
+fn is_viewer(id: &str, name: &str, me: &str) -> bool {
+    if id.is_empty() {
+        name == me
+    } else {
+        id == me
+    }
+}
+
+impl Review {
+    fn by(&self, me: &str) -> bool {
+        is_viewer(&self.author_id, &self.author, me)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pr {
+    pub forge: Forge,
     pub repo: String,
     pub number: u64,
     pub title: String,
     pub url: String,
     pub author: String,
+    /// The author's account ID on forges that have one. Empty on GitHub.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub author_id: String,
     pub head: String,
     pub draft: bool,
     pub additions: u64,
@@ -42,6 +74,26 @@ pub struct Pr {
 impl Pr {
     pub fn size(&self) -> u64 {
         self.additions + self.deletions
+    }
+
+    fn authored_by(&self, me: &str) -> bool {
+        is_viewer(&self.author_id, &self.author, me)
+    }
+
+    /// Link to the changes between a commit and the head.
+    fn compare_from(&self, sha: &str) -> String {
+        match self.forge {
+            Forge::Github => format!("{}/files/{}..{}", self.url, sha, self.head),
+            // Bitbucket compares `source..destination` and shows what the source adds.
+            Forge::Bitbucket => {
+                let base = self
+                    .url
+                    .split("/pull-requests/")
+                    .next()
+                    .unwrap_or(&self.url);
+                format!("{base}/branches/compare/{}..{sha}", self.head)
+            }
+        }
     }
 }
 
@@ -241,14 +293,14 @@ pub fn classify(pr: Pr, me: &str) -> Item {
     let mut last_reviewed_sha = None;
     let (turn, reason_code, reason): Verdict = if pr.draft {
         (Turn::Draft, "draft", "draft".into())
-    } else if pr.author == me {
+    } else if pr.authored_by(me) {
         classify_mine(&pr, me)
     } else if pr.decision == "APPROVED" {
         (Turn::WaitAuthor, "approved", "approved, not merged".into())
     } else if let Some((code, text)) = blocker(&pr) {
         (Turn::WaitAuthor, code, text)
     } else {
-        match pr.reviews.iter().find(|r| r.author == me) {
+        match pr.reviews.iter().find(|r| r.by(me)) {
             None => (Turn::Review, "no-review", "no review from you".into()),
             Some(r) if r.commit != pr.head => {
                 last_reviewed_sha = Some(r.commit.clone());
@@ -268,9 +320,7 @@ pub fn classify(pr: Pr, me: &str) -> Item {
             ),
         }
     };
-    let compare = last_reviewed_sha
-        .as_ref()
-        .map(|sha| format!("{}/files/{}..{}", pr.url, sha, pr.head));
+    let compare = last_reviewed_sha.as_ref().map(|sha| pr.compare_from(sha));
     let blocked_by = if pr.decision == "CHANGES_REQUESTED" {
         pr.changes_requested
             .iter()
@@ -302,11 +352,7 @@ fn classify_mine(pr: &Pr, me: &str) -> Verdict {
         return v;
     }
     // A bot review at head does not move the PR toward an approval, so only teammates count.
-    let mut peers = pr
-        .reviews
-        .iter()
-        .filter(|r| r.author != me && !r.bot)
-        .peekable();
+    let mut peers = pr.reviews.iter().filter(|r| !r.by(me) && !r.bot).peekable();
     if peers.peek().is_none() {
         return (Turn::WaitReview, "no-review", "no review yet".into());
     }
@@ -388,7 +434,7 @@ mod tests {
             author: "r".into(),
             state: "CHANGES_REQUESTED".into(),
             commit: HEAD.into(),
-            bot: false,
+            ..Review::default()
         }];
         assert_eq!(
             not_ready(&p),
@@ -636,6 +682,86 @@ mod tests {
                 ..pr(ME)
             }),
             Turn::Merge
+        );
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    fn reviewer(name: &str, id: &str, commit: &str) -> Review {
+        Review {
+            author: name.into(),
+            author_id: id.into(),
+            state: "COMMENTED".into(),
+            commit: commit.into(),
+            ..Review::default()
+        }
+    }
+
+    /// Two people can share a display name, so the account ID decides who the viewer is.
+    #[test]
+    fn the_viewer_is_matched_by_account_id_when_there_is_one() {
+        let pr = Pr {
+            forge: Forge::Bitbucket,
+            author: "Sam Lee".into(),
+            author_id: "acct:author".into(),
+            head: "new".into(),
+            ci: "SUCCESS".into(),
+            reviews: vec![
+                reviewer("Pat Kim", "acct:other", "new"),
+                reviewer("Pat Kim", "acct:me", "old"),
+            ],
+            ..Pr::default()
+        };
+        let item = classify(pr, "acct:me");
+        assert_eq!(item.reason_code, "head-moved");
+        assert_eq!(item.last_reviewed_sha.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_pr_is_mine_by_account_id_not_by_name() {
+        let mut pr = Pr {
+            author: "Pat Kim".into(),
+            author_id: "acct:me".into(),
+            head: "h".into(),
+            ci: "FAILURE".into(),
+            ..Pr::default()
+        };
+        assert_eq!(classify(pr.clone(), "acct:me").turn, Turn::Fix);
+        pr.author_id = "acct:someone-else".into();
+        assert_eq!(classify(pr, "acct:me").turn, Turn::WaitAuthor);
+    }
+
+    #[test]
+    fn github_still_matches_by_login() {
+        let pr = Pr {
+            author: "me".into(),
+            ci: "FAILURE".into(),
+            ..Pr::default()
+        };
+        assert_eq!(classify(pr, "me").turn, Turn::Fix);
+    }
+
+    #[test]
+    fn the_item_names_its_forge_and_adds_no_id_field_on_github() {
+        let v = serde_json::to_value(classify(Pr::default(), "me")).unwrap();
+        assert_eq!(v["forge"], "github");
+        assert!(v.get("authorId").is_none());
+    }
+
+    #[test]
+    fn a_bitbucket_compare_link_shows_what_the_head_adds_to_the_reviewed_commit() {
+        let pr = Pr {
+            forge: Forge::Bitbucket,
+            url: "https://bitbucket.org/ws/repo/pull-requests/7".into(),
+            head: "newnewnew".into(),
+            ..Pr::default()
+        };
+        assert_eq!(
+            pr.compare_from("oldoldold"),
+            "https://bitbucket.org/ws/repo/branches/compare/newnewnew..oldoldold"
         );
     }
 }

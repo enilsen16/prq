@@ -1,6 +1,6 @@
 //! Reads from GitHub through the `gh` command.
 
-use crate::classify::{Pr, Review};
+use crate::classify::{Forge, Pr, Review};
 use crate::diff;
 use crate::parallel::parallel_map;
 use crate::report;
@@ -112,6 +112,7 @@ impl Node {
                 author: author.login,
                 state: r.state,
                 commit: r.commit.unwrap_or_default().oid,
+                ..Review::default()
             });
         }
         let approved_by = standing
@@ -121,6 +122,7 @@ impl Node {
             .collect();
         standing.retain(|r| r.state == "CHANGES_REQUESTED");
         Pr {
+            forge: Forge::Github,
             merge_state: self.merge_state_status,
             approved_by,
             changes_requested: standing,
@@ -160,11 +162,13 @@ impl Node {
                         author: author.login,
                         state: r.state,
                         commit: r.commit.unwrap_or_default().oid,
+                        ..Review::default()
                     }
                 })
                 .collect(),
             created: self.created_at,
             changed_files: self.changed_files,
+            ..Pr::default()
         }
     }
 }
