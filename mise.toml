@@ -6,6 +6,10 @@ rust = "stable"
 #   [env]
 #   PRQ_ORG = "your-org"
 #   PRQ_TEAM = "login1,login2"
+#
+# Bitbucket Cloud is read through the `bb` CLI, and only when you name repositories:
+#   PRQ_BITBUCKET_REPOS = "workspace/repo,workspace/other"
+#   PRQ_BITBUCKET_TEAM = "account-id-1,account-id-2"
 
 [tasks.test]
 description = "Run the unit tests"
