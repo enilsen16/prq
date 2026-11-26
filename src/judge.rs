@@ -179,9 +179,24 @@ impl Judge {
         self.questions.iter().map(|q| q.key.as_str()).collect()
     }
 
-    /// One Converse call, retried on throttling. Err means the key was refused,
-    /// which every later call would hit too, so the caller should stop.
+    /// Asks again once when the answer breaks its shape, because the model
+    /// sometimes drops a key at random. A second bad answer stands as a failure.
+    /// Err means the key was refused, which every later call would hit too.
     pub fn ask(&self, diff: &str, token: &str) -> Result<Asked, String> {
+        let first = self.ask_once(diff, token)?;
+        if first.result.is_ok() {
+            return Ok(first);
+        }
+        let second = self.ask_once(diff, token)?;
+        Ok(Asked {
+            result: second.result,
+            input_tokens: first.input_tokens + second.input_tokens,
+            output_tokens: first.output_tokens + second.output_tokens,
+        })
+    }
+
+    /// One Converse call, retried on throttling and network errors.
+    fn ask_once(&self, diff: &str, token: &str) -> Result<Asked, String> {
         let body = self.request_body(diff).to_string();
         let url = self.url();
         let mut last = String::new();
@@ -222,7 +237,8 @@ impl Judge {
                 Ok(reply) => Asked {
                     input_tokens: reply.input_tokens,
                     output_tokens: reply.output_tokens,
-                    result: parse_answer(&reply, &self.keys()),
+                    result: parse_answer(&reply, &self.keys())
+                        .map_err(|e| format!("{e}; answer ends {:?}", tail(&reply.text))),
                 },
                 Err(e) => Asked {
                     result: Err(e),
@@ -237,6 +253,12 @@ impl Judge {
             output_tokens: 0,
         })
     }
+}
+
+/// The end of a rejected answer shows how it went wrong without logging all of it.
+fn tail(text: &str) -> String {
+    let chars: Vec<char> = text.trim_end().chars().collect();
+    chars[chars.len().saturating_sub(160)..].iter().collect()
 }
 
 /// Error bodies can carry account numbers, so they are masked and cut short.
