@@ -20,7 +20,7 @@ const MERGE_STATE_FIELD: &str = "mergeStateStatus";
 const FIELDS: &str =
     "number title url isDraft additions deletions changedFiles createdAt headRefOid reviewDecision mergeable \
 author{login} repository{name} \
-commits(last:1){nodes{commit{statusCheckRollup{state}}}} \
+headRef{target{... on Commit{committedDate statusCheckRollup{state}}}} \
 latestReviews(first:30){nodes{state author{login __typename} commit{oid}}} \
 opinions: reviews(last:40, states:[APPROVED,CHANGES_REQUESTED,DISMISSED]){nodes{state author{login __typename} commit{oid}}} \
 reviewThreads(first:100){nodes{isResolved}}";
@@ -41,15 +41,27 @@ struct Nodes<T> {
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
-struct CommitNode {
-    commit: CommitInfo,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
 struct CommitInfo {
     status_check_rollup: Option<State>,
     oid: String,
+    committed_date: String,
+}
+
+/// The branch the pull request is opened from. Its target is the head commit, which
+/// `commits(last:1)` can miss because it orders by commit date.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct HeadRef {
+    target: CommitInfo,
+}
+
+impl HeadRef {
+    fn ci(self) -> String {
+        self.target
+            .status_check_rollup
+            .map(|s| s.state)
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -96,7 +108,7 @@ struct Node {
     opinions: Nodes<ReviewNode>,
     author: Option<Login>,
     repository: Repo,
-    commits: Nodes<CommitNode>,
+    head_ref: Option<HeadRef>,
     latest_reviews: Nodes<ReviewNode>,
     review_threads: Nodes<Thread>,
 }
@@ -122,8 +134,10 @@ impl Node {
             .map(|r| r.author.clone())
             .collect();
         standing.retain(|r| r.state == "CHANGES_REQUESTED");
+        let head = self.head_ref.unwrap_or_default().target;
         Pr {
             forge: Forge::Github,
+            head_committed_at: head.committed_date,
             merge_state: self.merge_state_status,
             approved_by,
             changes_requested: standing,
@@ -138,12 +152,8 @@ impl Node {
             deletions: self.deletions,
             decision: self.review_decision.unwrap_or_default(),
             mergeable: self.mergeable,
-            ci: self
-                .commits
-                .nodes
-                .into_iter()
-                .next()
-                .and_then(|c| c.commit.status_check_rollup)
+            ci: head
+                .status_check_rollup
                 .map(|s| s.state)
                 .unwrap_or_default(),
             open_threads: self
@@ -285,7 +295,7 @@ struct FoundNode {
     id: String,
     url: String,
     head_ref_oid: String,
-    commits: Nodes<CommitNode>,
+    head_ref: Option<HeadRef>,
 }
 
 /// What a search returns for one pull request. Only `id` is set unless the
@@ -303,7 +313,7 @@ pub const ID_FIELDS: &str = "id";
 /// Search fields that also say where each head is and how its checks ended, so
 /// a caller can leave out pull requests it has nothing new to learn about.
 pub const HEAD_FIELDS: &str =
-    "id url headRefOid commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
+    "id url headRefOid headRef{target{... on Commit{committedDate statusCheckRollup{state}}}}";
 
 #[derive(Deserialize)]
 struct NodesData {
@@ -328,14 +338,7 @@ pub fn search_found(q: &str, fields: &str, limit: usize) -> Result<Vec<Found>, S
             id: n.id,
             url: n.url,
             head: n.head_ref_oid,
-            ci: n
-                .commits
-                .nodes
-                .into_iter()
-                .next()
-                .and_then(|c| c.commit.status_check_rollup)
-                .map(|s| s.state)
-                .unwrap_or_default(),
+            ci: n.head_ref.unwrap_or_default().ci(),
         })
         .collect())
 }
@@ -680,22 +683,32 @@ mod fetch_tests {
     fn a_search_node_gives_the_head_and_how_its_checks_ended() {
         let node: FoundNode = serde_json::from_str(
             r#"{"id":"PR_1","url":"https://example.test/o/r/pull/1","headRefOid":"abc",
-                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}"#,
+                "headRef":{"target":{"statusCheckRollup":{"state":"SUCCESS"}}}}"#,
         )
         .unwrap();
         assert_eq!(node.head_ref_oid, "abc");
-        assert_eq!(
-            node.commits.nodes[0]
-                .commit
-                .status_check_rollup
-                .as_ref()
-                .unwrap()
-                .state,
-            "SUCCESS"
-        );
+        assert_eq!(node.head_ref.unwrap().ci(), "SUCCESS");
         // A search that asks only for the ID still parses.
         let bare: FoundNode = serde_json::from_str(r#"{"id":"PR_2"}"#).unwrap();
-        assert!(bare.head_ref_oid.is_empty() && bare.commits.nodes.is_empty());
+        assert!(bare.head_ref_oid.is_empty() && bare.head_ref.is_none());
+    }
+
+    #[test]
+    fn ci_and_commit_time_come_from_the_head_ref() {
+        let node: Node = serde_json::from_str(
+            r#"{"number":4,"headRefOid":"h1",
+                "headRef":{"target":{"committedDate":"2026-11-25T10:00:00Z",
+                                     "statusCheckRollup":{"state":"PENDING"}}}}"#,
+        )
+        .unwrap();
+        let pr = node.into_pr();
+        assert_eq!(pr.ci, "PENDING");
+        assert_eq!(pr.head_committed_at, "2026-11-25T10:00:00Z");
+        // A branch that is gone leaves no head to read, which is not green.
+        let gone = serde_json::from_str::<Node>(r#"{"number":5,"headRef":null}"#)
+            .unwrap()
+            .into_pr();
+        assert!(gone.ci.is_empty() && gone.head_committed_at.is_empty());
     }
 
     #[test]

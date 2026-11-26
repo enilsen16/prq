@@ -50,6 +50,9 @@ pub struct Pr {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub author_id: String,
     pub head: String,
+    /// When the head commit was made. Empty when the forge does not say.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub head_committed_at: String,
     pub draft: bool,
     pub additions: u64,
     pub deletions: u64,
