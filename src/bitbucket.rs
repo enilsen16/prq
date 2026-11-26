@@ -11,23 +11,47 @@ use std::process::Command;
 
 const API_ROOT: &str = "https://api.bitbucket.org/2.0/";
 
+/// `bb` stops writing at 64 KiB when its output goes to a pipe, which cuts a large diff or
+/// listing short without an error. A file has no such limit, so its output goes to one.
+const PIPE_CUT: usize = 65_536;
+
+fn scratch_file() -> Result<(std::path::PathBuf, std::fs::File), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("prq-bb-{}-{n}", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok((path, file))
+}
+
 /// The only place that names the Bitbucket CLI and how it makes a request. The method
 /// is always GET, so nothing in this module can write to Bitbucket.
 fn api(path: &str) -> Result<String, String> {
+    let (tmp, file) = scratch_file()?;
     let out = Command::new("bb")
         .args(["api", "-X", "GET", path])
-        .output()
-        .map_err(|e| format!("cannot run bb: {e}"))?;
+        .stdout(file)
+        .output();
+    let body = std::fs::read(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let out = out.map_err(|e| format!("cannot run bb: {e}"))?;
+    let body = String::from_utf8_lossy(&body.map_err(|e| format!("cannot read bb output: {e}"))?)
+        .into_owned();
+    let short = path.split('?').next().unwrap_or(path);
     if !out.status.success() {
-        let say = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
-        let (err, body) = (say(&out.stderr), say(&out.stdout));
-        let text = if err.is_empty() { body } else { err };
-        return Err(format!(
-            "bb api {}: {text}",
-            path.split('?').next().unwrap_or(path)
-        ));
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let text = if err.is_empty() { body.trim() } else { &err };
+        return Err(format!("bb api {short}: {text}"));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    if body.len() == PIPE_CUT {
+        return Err(format!("bb api {short}: output stopped at 64 KiB"));
+    }
+    Ok(body)
 }
 
 fn get<T: DeserializeOwned>(path: &str) -> Result<T, String> {
@@ -1216,5 +1240,21 @@ mod tests {
     #[test]
     fn a_listing_names_each_field_under_values() {
         assert!(prefixed("id,links.html.href").starts_with("values.id,values.links.html.href"));
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::scratch_file;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn each_call_gets_its_own_private_file() {
+        let (a, fa) = scratch_file().unwrap();
+        let (b, _fb) = scratch_file().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(fa.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let _ = std::fs::remove_file(a);
+        let _ = std::fs::remove_file(b);
     }
 }
