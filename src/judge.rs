@@ -1,6 +1,7 @@
 //! Asks one model a fixed set of yes-or-no questions about a diff. The answer
 //! is a fact for the verdict, never the verdict itself.
 
+use crate::clip;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -78,10 +79,6 @@ pub struct Asked {
     pub result: Result<Answers, String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
-}
-
-fn clip(s: &str) -> String {
-    crate::clip(s.trim(), MAX_TEXT)
 }
 
 impl Judge {
@@ -181,20 +178,32 @@ impl Judge {
     /// sometimes drops a key at random. A second bad answer stands as a failure.
     /// Err means the key was refused, which every later call would hit too.
     pub fn ask(&self, diff: &str, token: &str) -> Result<Asked, String> {
-        let first = self.ask_once(diff, token)?;
-        if first.result.is_ok() {
-            return Ok(first);
+        let keys = self.keys();
+        let mut asked = Asked {
+            result: Err(String::new()),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        for _ in 0..2 {
+            asked.result = match self.ask_once(diff, token)? {
+                Ok(reply) => {
+                    asked.input_tokens += reply.input_tokens;
+                    asked.output_tokens += reply.output_tokens;
+                    parse_answer(&reply, &keys)
+                        .map_err(|e| format!("{e}; answer ends {:?}", tail(&reply.text)))
+                }
+                Err(e) => Err(e),
+            };
+            if asked.result.is_ok() {
+                break;
+            }
         }
-        let second = self.ask_once(diff, token)?;
-        Ok(Asked {
-            result: second.result,
-            input_tokens: first.input_tokens + second.input_tokens,
-            output_tokens: first.output_tokens + second.output_tokens,
-        })
+        Ok(asked)
     }
 
-    /// One Converse call, retried on throttling and network errors.
-    fn ask_once(&self, diff: &str, token: &str) -> Result<Asked, String> {
+    /// One Converse call, retried on throttling and network errors. The inner
+    /// Err is a call that failed, the outer one a refused key.
+    fn ask_once(&self, diff: &str, token: &str) -> Result<Result<Reply, String>, String> {
         let body = self.request_body(diff).to_string();
         let url = self.url();
         let mut last = String::new();
@@ -231,25 +240,9 @@ impl Judge {
                     continue;
                 }
             };
-            return Ok(match parse_reply(&text) {
-                Ok(reply) => Asked {
-                    input_tokens: reply.input_tokens,
-                    output_tokens: reply.output_tokens,
-                    result: parse_answer(&reply, &self.keys())
-                        .map_err(|e| format!("{e}; answer ends {:?}", tail(&reply.text))),
-                },
-                Err(e) => Asked {
-                    result: Err(e),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                },
-            });
+            return Ok(parse_reply(&text));
         }
-        Ok(Asked {
-            result: Err(last),
-            input_tokens: 0,
-            output_tokens: 0,
-        })
+        Ok(Err(last))
     }
 }
 
@@ -299,40 +292,38 @@ fn parse_answer(reply: &Reply, keys: &[&str]) -> Result<Answers, String> {
             .ok_or("answer opens a code fence and does not close it")?
             .trim();
     }
-    let obj: serde_json::Map<String, Value> =
+    let raw: RawAnswer =
         serde_json::from_str(text).map_err(|e| format!("answer is not one JSON object: {e}"))?;
-    for k in obj.keys() {
-        if !keys.contains(&k.as_str()) && k != "evidence" && k != "summary" {
-            return Err(format!("answer has an unexpected key {k}"));
-        }
+    if let Some(k) = raw.flags.keys().find(|k| !keys.contains(&k.as_str())) {
+        return Err(format!("answer has an unexpected key {k}"));
     }
-    let mut flags = Vec::new();
-    for k in keys {
-        match obj.get(*k) {
-            Some(Value::Bool(b)) => flags.push((k.to_string(), *b)),
-            Some(_) => return Err(format!("answer for {k} is not true or false")),
-            None => return Err(format!("answer lacks key {k}")),
-        }
-    }
-    let evidence = match obj.get("evidence") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|i| i.as_str().map(clip).ok_or("evidence entry is not text"))
-            .take(MAX_EVIDENCE)
-            .collect::<Result<Vec<_>, _>>()?,
-        Some(_) => return Err("evidence is not a list".into()),
-        None => return Err("answer lacks key evidence".into()),
-    };
-    let summary = match obj.get("summary") {
-        Some(Value::String(s)) => clip(s),
-        Some(_) => return Err("summary is not text".into()),
-        None => return Err("answer lacks key summary".into()),
-    };
+    let flags = keys
+        .iter()
+        .map(|k| match raw.flags.get(*k) {
+            Some(Value::Bool(b)) => Ok((k.to_string(), *b)),
+            Some(_) => Err(format!("answer for {k} is not true or false")),
+            None => Err(format!("answer lacks key {k}")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Answers {
         flags,
-        evidence,
-        summary,
+        evidence: raw
+            .evidence
+            .iter()
+            .take(MAX_EVIDENCE)
+            .map(|e| clip(e.trim(), MAX_TEXT))
+            .collect(),
+        summary: clip(raw.summary.trim(), MAX_TEXT),
     })
+}
+
+/// The answer's fixed keys, with every other key left for the question check.
+#[derive(Deserialize)]
+struct RawAnswer {
+    evidence: Vec<String>,
+    summary: String,
+    #[serde(flatten)]
+    flags: serde_json::Map<String, Value>,
 }
 
 #[cfg(test)]
