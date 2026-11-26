@@ -9,7 +9,7 @@ use crate::time::{format_utc, now_secs};
 use crate::verdict::{decide, rule_reasons, DiffState, Facts, JudgeState, Verdict};
 use crate::watch::Rules;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +80,44 @@ pub fn head_key(url: &str, head: &str) -> String {
 /// those pull requests out before it reads their details.
 pub fn settled(log: &str) -> Result<HashSet<String>, String> {
     Ok(seen(&read_log(&read_optional(log)?)))
+}
+
+/// What the shadow log says about one head, for callers that list pull requests.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Note {
+    pub verdict: String,
+    pub reasons: Vec<String>,
+}
+
+/// The verdict for each head in the log. A final verdict stays, because it was
+/// reached when the head was ready. A not-ready line is replaced by any later line.
+pub fn notes(log: &[Logged]) -> HashMap<String, Note> {
+    let mut out: HashMap<String, Note> = HashMap::new();
+    for l in log {
+        let k = head_key(&l.url, &l.head);
+        if out.get(&k).is_some_and(|n| n.verdict != "not-ready") {
+            continue;
+        }
+        out.insert(
+            k,
+            Note {
+                verdict: l.verdict.clone(),
+                reasons: l.reasons.clone(),
+            },
+        );
+    }
+    out
+}
+
+/// A missing or unreadable log means no verdicts, not an error: listing pull requests must not depend on it.
+pub fn load_notes(log: &str) -> HashMap<String, Note> {
+    notes(&read_log(&read_optional(log).unwrap_or_default()))
+}
+
+pub fn annotate(items: &mut [classify::Item], notes: &HashMap<String, Note>) {
+    for item in items {
+        item.shadow = notes.get(&head_key(&item.pr.url, &item.pr.head)).cloned();
+    }
 }
 
 pub fn already_judged(seen: &HashSet<String>, pr: &Pr, not_ready: &[&str]) -> bool {
@@ -551,6 +589,53 @@ new file mode 100644
         p.head = "def456".into();
         assert!(!already_judged(&s, &p, &[]));
         assert!(!s.contains(&head_key(&p.url, &p.head)));
+    }
+
+    #[test]
+    fn a_final_verdict_stays_and_a_not_ready_one_is_replaced() {
+        let line = |head: &str, verdict: &str, reasons: &[&str]| Logged {
+            url: "https://example.test/o/r/pull/1".into(),
+            head: head.into(),
+            verdict: verdict.into(),
+            reasons: reasons.iter().map(|r| r.to_string()).collect(),
+        };
+        let n = notes(&[
+            line("a", "not-ready", &["ci-red"]),
+            line("a", "would-approve", &[]),
+            line("a", "not-ready", &["changes-requested"]),
+            line("b", "not-ready", &["ci-red"]),
+            line("b", "not-ready", &["open-threads"]),
+        ]);
+        let at = |head: &str| n.get(&head_key("https://example.test/o/r/pull/1", head));
+        assert_eq!(at("a").unwrap().verdict, "would-approve");
+        assert_eq!(at("b").unwrap().reasons, vec!["open-threads".to_string()]);
+        assert_eq!(at("c"), None);
+    }
+
+    #[test]
+    fn an_item_gets_the_verdict_for_its_own_head_only() {
+        let mut items = vec![classify::classify(pr(), "me")];
+        let p = pr();
+        let mut n = HashMap::new();
+        n.insert(
+            head_key(&p.url, &p.head),
+            Note {
+                verdict: "needs-human".into(),
+                reasons: vec!["topic-hit".into()],
+            },
+        );
+        annotate(&mut items, &n);
+        let v = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(
+            v["shadow"],
+            serde_json::json!({"verdict": "needs-human", "reasons": ["topic-hit"]})
+        );
+        items[0].pr.head = "moved".into();
+        annotate(&mut items, &n);
+        assert!(serde_json::to_value(&items[0])
+            .unwrap()
+            .get("shadow")
+            .is_none());
     }
 
     #[test]

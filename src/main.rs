@@ -150,6 +150,7 @@ output
     item.mergeState  GitHub's verdict (CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE). Only `prq pr` returns it:
                    it is slow to compute, so `list` and `next` leave it out
   item.lastReviewedSha, item.compare   set on re-review: review only that diff
+  item.shadow      {verdict, reasons} from the shadow log, when it has a line for this head
   item.stackBelow  the number of your open PR this one is stacked on (its base is that PR's branch)
   item.stackBottom the lowest PR of the stack, on every PR in a stack of two or more
   item.waitingHours, item.nudgeTo, item.nudgeDue   on your own PRs. nudgeDue: waiting on a
@@ -500,9 +501,15 @@ fn noted(
 }
 
 /// Adds the facts that need the clock and the settings to a freshly classified item.
-fn finish(item: Item, settings: &facts::Settings, me: &str) -> Item {
+fn finish(
+    item: Item,
+    settings: &facts::Settings,
+    me: &str,
+    verdicts: &std::collections::HashMap<String, shadow::Note>,
+) -> Item {
     let mut items = [item];
     facts::apply(&mut items, settings, me, time::now_secs());
+    shadow::annotate(&mut items, verdicts);
     let [item] = items;
     item
 }
@@ -735,12 +742,13 @@ fn run() -> Result<(), String> {
     }
 
     if cmd == "pr" || cmd == "approve" {
+        let verdicts = shadow::load_notes(&shadow::log_path(log.clone()));
         let r = pr_ref.ok_or("this command needs a PR reference")?;
         if bitbucket::is_ref(&r) {
             let target = bitbucket::parse_ref(&r)?;
             let (me, _) = bitbucket::viewer()?;
             let item = classify(bitbucket::fetch_one(&target)?, &me);
-            return show(&finish(item, &settings, &me), table);
+            return show(&finish(item, &settings, &me, &verdicts), table);
         }
         let me = github_viewer()?;
         let (owner, repo, number) = parse_ref(&r, &org)?;
@@ -753,7 +761,7 @@ fn run() -> Result<(), String> {
         )];
         fetch_extras(&mut pr, &me)?;
         let [pr] = pr;
-        let item = finish(classify(pr, &me), &settings, &me);
+        let item = finish(classify(pr, &me), &settings, &me, &verdicts);
         if cmd == "approve" {
             return approve(&owner, &repo, &item, yes);
         }
@@ -1009,6 +1017,7 @@ fn run() -> Result<(), String> {
     print_warnings(&warnings);
     let now = time::now_secs();
     facts::apply(&mut items, &settings, &me, now);
+    shadow::annotate(&mut items, &shadow::load_notes(&shadow::log_path(log)));
     if units {
         let own = items
             .into_iter()

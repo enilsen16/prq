@@ -360,6 +360,9 @@ pub struct Item {
     /// The gated teams that requested this review or have a member among the reviewers.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gated_teams: Vec<String>,
+    /// What the shadow log says about this head, when it has a line for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<crate::shadow::Note>,
     /// Where the PR stands in the viewer's review queue: new, updated, or why it is
     /// skipped (wip, claimed, seen, settling, capped). Set on other people's open PRs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -538,6 +541,7 @@ pub fn classify(pr: Pr, me: &str) -> Item {
         fresh_reviewers: Vec::new(),
         waits_on_approval: None,
         threads_waiting_on_me: None,
+        shadow: None,
         gated_teams: Vec::new(),
         queue: None,
         rank: None,

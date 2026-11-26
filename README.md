@@ -72,6 +72,8 @@ Each item has a `turn`, and `waitingOn` says who acts.
 
 On `re-review`, `lastReviewedSha` and `compare` point at the diff since your last review.
 
+When the shadow log has a line for a pull request's head, the item carries it as `shadow: {verdict, reasons}`. A caller can then take the `needs-human` pull requests first.
+
 ### Units
 
 `prq list --units` prints your own pull requests as units. A unit is one pull request, or a stack: a pull request whose base is the branch of another of your open pull requests sits on that one. Members are listed bottom first. When two pull requests sit on one, the newer one comes first.
