@@ -460,6 +460,7 @@ fn reviews(pr: &PrJson, activity: &[Activity]) -> Vec<Review> {
             author_id: user.id().into(),
             state: state.into(),
             commit: head_at(&timeline, date).into(),
+            submitted_at: date.into(),
             bot: false,
         })
         .collect()
@@ -485,6 +486,7 @@ fn standing_changes(pr: &PrJson, activity: &[Activity]) -> Vec<Review> {
                 author_id: p.user.id().into(),
                 state: "CHANGES_REQUESTED".into(),
                 commit: made.map_or("", |t| head_at(&timeline, t)).into(),
+                submitted_at: made.unwrap_or_default().into(),
                 bot: false,
             }
         })

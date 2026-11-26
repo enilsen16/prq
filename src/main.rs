@@ -6,6 +6,7 @@ mod diff;
 mod facts;
 mod github;
 mod judge;
+mod notes;
 mod parallel;
 mod report;
 mod searchable;
@@ -73,6 +74,12 @@ flags
                        (env PRQ_BITBUCKET_TEAM)
   --settle-minutes N   how long a head with no checks sits before it is settled, default 20
                        (env PRQ_SETTLE_MINUTES)
+  --review-state DIR   notes kept per PR you review, read in place, never written
+                       (env PRQ_REVIEW_STATE). One file per PR, named <repo>-<number>.json,
+                       with lastReviewedSha, lastReviewedAt, claimedAt and
+                       history: [{posted: bool}]
+  --author-state DIR   the same for PRs you wrote (env PRQ_AUTHOR_STATE): lastNudge and
+                       lastNudgeSha
   --turn a,b           keep only these turns
   --waiting-on WHO     keep only viewer, reviewer or author
   --table              print a table for a person instead of JSON
@@ -403,6 +410,14 @@ fn github_viewer() -> Result<String, String> {
     Ok(gh(&["api", "user", "-q", ".login"])?.trim().to_string())
 }
 
+/// Attaches the local notes to a GitHub pull request. Notes are keyed by GitHub repository name.
+fn noted(mut pr: Pr, dirs: &notes::Dirs, warnings: &mut Vec<String>) -> Pr {
+    if pr.forge == Forge::Github {
+        pr.notes = dirs.load(&pr.repo, pr.number, warnings);
+    }
+    pr
+}
+
 /// Adds the facts that need the clock and the settings to a freshly classified item.
 fn finish(item: Item, settings: &facts::Settings) -> Item {
     let mut items = [item];
@@ -441,6 +456,14 @@ fn run() -> Result<(), String> {
         (false, None::<String>, None::<usize>, None::<String>);
     let mut sub = None::<String>;
     let mut settings = facts::Settings::default();
+    let mut dirs = notes::Dirs {
+        review: std::env::var("PRQ_REVIEW_STATE")
+            .ok()
+            .filter(|v| !v.is_empty()),
+        author: std::env::var("PRQ_AUTHOR_STATE")
+            .ok()
+            .filter(|v| !v.is_empty()),
+    };
     if let Ok(v) = std::env::var("PRQ_SETTLE_MINUTES") {
         settings.settle_minutes = facts::Settings::number("PRQ_SETTLE_MINUTES", &v)?;
     }
@@ -473,6 +496,12 @@ fn run() -> Result<(), String> {
             "--settle-minutes" => {
                 let v = args.next().ok_or("--settle-minutes needs a number")?;
                 settings.settle_minutes = facts::Settings::number("--settle-minutes", &v)?;
+            }
+            "--review-state" => {
+                dirs.review = Some(args.next().ok_or("--review-state needs a directory")?)
+            }
+            "--author-state" => {
+                dirs.author = Some(args.next().ok_or("--author-state needs a directory")?)
             }
             "--table" => table = true,
             "--yes" => yes = true,
@@ -584,7 +613,8 @@ fn run() -> Result<(), String> {
         }
         let me = github_viewer()?;
         let (owner, repo, number) = parse_ref(&r, &org)?;
-        let item = finish(classify(fetch_one(&owner, &repo, number)?, &me), &settings);
+        let pr = noted(fetch_one(&owner, &repo, number)?, &dirs, &mut Vec::new());
+        let item = finish(classify(pr, &me), &settings);
         if cmd == "approve" {
             return approve(&owner, &repo, &item, yes);
         }
@@ -730,8 +760,10 @@ fn run() -> Result<(), String> {
         let mut searches = peer_searches(&format!("{open} draft:false"));
         searches.push(("@me", open.to_string()));
         let (ids, found) = search_authors(&org, &repos, &searches, ID_FIELDS, usize::MAX)?;
+        let mut found = found;
         let items = fetch_prs(&ids)?
             .into_iter()
+            .map(|p| noted(p, &dirs, &mut found))
             .map(|p| classify(p, &me))
             .collect();
         Ok((items, found))

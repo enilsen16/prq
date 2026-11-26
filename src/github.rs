@@ -21,7 +21,7 @@ const FIELDS: &str =
     "number title url isDraft additions deletions changedFiles createdAt headRefOid reviewDecision mergeable \
 author{login} repository{name} \
 headRef{target{... on Commit{committedDate statusCheckRollup{state}}}} \
-latestReviews(first:30){nodes{state author{login __typename} commit{oid}}} \
+latestReviews(first:30){nodes{state submittedAt author{login __typename} commit{oid}}} \
 opinions: reviews(last:40, states:[APPROVED,CHANGES_REQUESTED,DISMISSED]){nodes{state author{login __typename} commit{oid}}} \
 reviewThreads(first:100){nodes{isResolved}}";
 
@@ -71,9 +71,10 @@ struct State {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 struct ReviewNode {
     state: String,
+    submitted_at: Option<String>,
     author: Option<Login>,
     commit: Option<CommitInfo>,
 }
@@ -173,6 +174,7 @@ impl Node {
                         author: author.login,
                         state: r.state,
                         commit: r.commit.unwrap_or_default().oid,
+                        submitted_at: r.submitted_at.unwrap_or_default(),
                         ..Review::default()
                     }
                 })

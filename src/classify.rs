@@ -1,3 +1,5 @@
+use crate::notes::Notes;
+use crate::time;
 use serde::Serialize;
 
 /// Where a pull request lives.
@@ -18,6 +20,9 @@ pub struct Review {
     pub author_id: String,
     pub state: String,
     pub commit: String,
+    /// When the review was submitted. Empty when the forge does not say.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub submitted_at: String,
     /// True for GitHub App reviewers. Agents that post from a person's account are not bots here.
     pub bot: bool,
 }
@@ -69,6 +74,9 @@ pub struct Pr {
     /// Standing change requests. A later comment review does not clear one.
     pub changes_requested: Vec<Review>,
     pub created: String,
+    /// What other tools noted about this PR in local files, read in place.
+    #[serde(flatten)]
+    pub notes: Notes,
     /// GitHub's file count, kept out of the output because only the shadow checks use it.
     #[serde(skip)]
     pub changed_files: Option<u64>,
@@ -97,6 +105,38 @@ impl Pr {
                 format!("{base}/branches/compare/{}..{sha}", self.head)
             }
         }
+    }
+}
+
+/// The head the viewer last reviewed, and when.
+pub struct Seen {
+    pub commit: String,
+    pub at: String,
+}
+
+/// The viewer's last review of the PR: the later of their latest posted review
+/// and their last local run. A clean local review posts nothing, so GitHub alone
+/// would call the PR unreviewed. A draft review that was never posted does not count.
+pub fn last_review(p: &Pr, me: &str) -> Option<Seen> {
+    let posted = p
+        .reviews
+        .iter()
+        .find(|r| r.by(me) && r.state != "PENDING")
+        .map(|r| Seen {
+            commit: r.commit.clone(),
+            at: r.submitted_at.clone(),
+        });
+    let local = p.notes.last_reviewed_sha.as_ref().map(|sha| Seen {
+        commit: sha.clone(),
+        at: p.notes.last_reviewed_at.clone().unwrap_or_default(),
+    });
+    match (posted, local) {
+        (Some(g), Some(l)) => {
+            // Ties and unreadable times go to GitHub, which is the record other people can see.
+            let (gt, lt) = (time::epoch(&g.at), time::epoch(&l.at));
+            Some(if lt > gt { l } else { g })
+        }
+        (g, l) => g.or(l),
     }
 }
 
@@ -311,10 +351,10 @@ pub fn classify(pr: Pr, me: &str) -> Item {
     } else if let Some((code, text)) = blocker(&pr) {
         (Turn::WaitAuthor, code, text)
     } else {
-        match pr.reviews.iter().find(|r| r.by(me)) {
+        match last_review(&pr, me) {
             None => (Turn::Review, "no-review", "no review from you".into()),
             Some(r) if r.commit != pr.head => {
-                last_reviewed_sha = Some(r.commit.clone());
+                last_reviewed_sha = Some(r.commit);
                 (
                     Turn::Rereview,
                     "head-moved",
@@ -515,6 +555,45 @@ mod tests {
     #[test]
     fn peer_pr_without_my_review_needs_review() {
         assert_eq!(turn(pr("peer")), Turn::Review);
+    }
+
+    fn noted(p: &mut Pr, sha: &str, at: &str) {
+        p.notes.last_reviewed_sha = Some(sha.into());
+        p.notes.last_reviewed_at = Some(at.into());
+    }
+
+    fn posted(commit: &str, at: &str, state: &str) -> Review {
+        Review {
+            submitted_at: at.into(),
+            state: state.into(),
+            ..rev("me", commit).remove(0)
+        }
+    }
+
+    #[test]
+    fn a_local_review_at_head_counts_when_nothing_was_posted() {
+        let mut p = pr("peer");
+        noted(&mut p, HEAD, "2026-11-20T10:00:00Z");
+        assert_eq!(turn(p), Turn::Approve);
+    }
+
+    #[test]
+    fn the_later_of_a_posted_and_a_local_review_decides() {
+        let mut p = pr("peer");
+        p.reviews = vec![posted("old", "2026-11-20T10:00:00Z", "COMMENTED")];
+        noted(&mut p, HEAD, "2026-11-21T10:00:00Z");
+        assert_eq!(turn(p.clone()), Turn::Approve);
+        noted(&mut p, "older", "2026-11-19T10:00:00Z");
+        let item = classify(p, ME);
+        assert_eq!(item.turn, Turn::Rereview);
+        assert_eq!(item.last_reviewed_sha.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_review_draft_that_was_never_posted_does_not_count() {
+        let mut p = pr("peer");
+        p.reviews = vec![posted(HEAD, "2026-11-20T10:00:00Z", "PENDING")];
+        assert_eq!(turn(p), Turn::Review);
     }
 
     #[test]
