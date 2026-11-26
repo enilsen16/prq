@@ -1,6 +1,7 @@
 //! Compares shadow verdicts with what people did with the same pull requests.
 
-use crate::shadow::Logged;
+use crate::github::{fetch_laters, fetch_outcomes};
+use crate::shadow::{read_log, Logged};
 use crate::watch::Rules;
 use serde::Serialize;
 use serde_json::Value;
@@ -33,7 +34,7 @@ pub struct Later {
 }
 
 fn time(v: &Value) -> Option<i64> {
-    v.as_str().and_then(crate::epoch)
+    v.as_str().and_then(crate::time::epoch)
 }
 
 fn paths(v: &Value) -> Vec<String> {
@@ -249,6 +250,18 @@ pub fn summarize(
     report
 }
 
+/// Reads a shadow log and checks its latest lines against GitHub.
+pub fn build(log: &str, rules: &Rules, limit: usize) -> Result<Report, String> {
+    let text = std::fs::read_to_string(log).map_err(|e| format!("cannot read {log}: {e}"))?;
+    let entries = latest(&read_log(&text));
+    let outcomes = fetch_outcomes(&entries[..entries.len().min(limit)]);
+    let (laters, capped) = fetch_laters(&outcomes)?;
+    let mut r = summarize(&entries, &outcomes, &laters, rules);
+    r.log = log.to_string();
+    r.follow_up_scan_capped = capped;
+    Ok(r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,7 +313,7 @@ mod tests {
             number,
             url: format!("https://github.com/acme/shop/pull/{number}"),
             title: title.into(),
-            merged_at: crate::epoch(merged).unwrap(),
+            merged_at: crate::time::epoch(merged).unwrap(),
             files: files.iter().map(|f| f.to_string()).collect(),
         }
     }
