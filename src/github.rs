@@ -1,6 +1,6 @@
 //! Reads from GitHub through the `gh` command.
 
-use crate::classify::{Comment, Forge, Pr, Review};
+use crate::classify::{Comment, Forge, OwnCommit, Pr, Reply, Review};
 use crate::diff;
 use crate::parallel::parallel_map;
 use crate::report;
@@ -18,7 +18,7 @@ use std::process::Command;
 const MERGE_STATE_FIELD: &str = "mergeStateStatus";
 
 const FIELDS: &str =
-    "number title url isDraft additions deletions changedFiles createdAt headRefOid reviewDecision mergeable \
+    "id number title url isDraft additions deletions changedFiles createdAt headRefOid reviewDecision mergeable \
 baseRefName headRefName labels(first:20){nodes{name}} \
 comments(last:30){nodes{createdAt author{login}}} \
 reviewRequests(first:20){nodes{requestedReviewer{__typename ... on Team{slug} ... on User{login}}}} author{login} repository{name} \
@@ -127,6 +127,7 @@ struct Repo {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct Node {
+    id: String,
     number: u64,
     title: String,
     url: String,
@@ -253,6 +254,7 @@ impl Node {
             approved_by,
             changes_requested: standing,
             repo: self.repository.name,
+            node_id: self.id,
             number: self.number,
             title: self.title,
             url: self.url,
@@ -580,13 +582,12 @@ commits{totalCount} reviewThreads{totalCount} \
 timelineItems(itemTypes:[READY_FOR_REVIEW_EVENT],last:1){nodes{... on ReadyForReviewEvent{createdAt}}} \
 reviews(first:100){totalCount nodes{state submittedAt author{login __typename}}}";
 
-/// The raw nodes the weekly numbers are read from, a batch at a time. One failed
-/// batch fails the call, so a short answer is never taken for the whole window.
-pub fn fetch_stats(found: &[Found]) -> Result<Vec<Value>, String> {
-    let ids = unique_ids(found);
+/// The raw nodes for some IDs with the given fields, a batch at a time. One failed
+/// batch fails the call, so a short answer is never taken for the whole list.
+fn fetch_values(ids: &[&str], fields: &str) -> Result<Vec<Value>, String> {
     let batches: Vec<&[&str]> = ids.chunks(DETAIL_BATCH).collect();
     let fetched = parallel_map(&batches, DETAIL_WORKERS, |batch| {
-        let query = nodes_query_for(batch, STATS_FIELDS)?;
+        let query = nodes_query_for(batch, fields)?;
         let data = graphql::<Value>(&["-f", &query])?;
         Ok::<Vec<Value>, String>(
             data["nodes"]
@@ -603,6 +604,116 @@ pub fn fetch_stats(found: &[Found]) -> Result<Vec<Value>, String> {
         nodes.extend(batch??);
     }
     Ok(nodes)
+}
+
+/// The raw nodes the weekly numbers are read from.
+pub fn fetch_stats(found: &[Found]) -> Result<Vec<Value>, String> {
+    fetch_values(&unique_ids(found), STATS_FIELDS)
+}
+
+/// Only what the count of threads that wait on the viewer needs: who wrote the last comment of each thread.
+const THREAD_FIELDS: &str =
+    "id reviewThreads(first:100){nodes{isResolved comments(last:1){nodes{author{login __typename}}}}}";
+
+/// The PR's own commits, which leave out what the base has, newest last. A merge has two parents.
+const OWN_COMMIT_FIELDS: &str = "id commits(last:50){nodes{commit{oid parents{totalCount}}}}";
+
+/// The author of the last comment on each unresolved thread of one PR node.
+fn replies_of(node: &Value) -> Vec<Reply> {
+    node["reviewThreads"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["isResolved"] != true)
+        .map(|t| {
+            let author = &t["comments"]["nodes"][0]["author"];
+            Reply {
+                author: author["login"].as_str().unwrap_or_default().to_string(),
+                // Anything but a person's account is no one to wait for. A deleted account has no type.
+                bot: author["__typename"] != "User",
+            }
+        })
+        .collect()
+}
+
+/// The commits of one PR node, oldest first.
+fn own_commits_of(node: &Value) -> Vec<OwnCommit> {
+    node["commits"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| OwnCommit {
+            sha: c["commit"]["oid"].as_str().unwrap_or_default().to_string(),
+            merge: c["commit"]["parents"]["totalCount"].as_u64().unwrap_or(0) > 1,
+        })
+        .collect()
+}
+
+/// Whether a reviewer's commit may differ from the head, so the PR's own commits are needed
+/// to tell if anything new came after it. When every review and the last nudge are at the head, nothing is.
+pub fn needs_own_commits(pr: &Pr, me: &str) -> bool {
+    pr.notes
+        .last_nudge_sha
+        .as_ref()
+        .is_some_and(|s| *s != pr.head)
+        || crate::classify::human_reviews(pr, me).any(|r| r.commit != pr.head)
+}
+
+/// Reads, for the viewer's own PRs, the fields that are too costly to ask for on every PR:
+/// the last commenter of each unresolved thread, and the PR's own commits where a reviewer
+/// is not at the head. Only the PRs that need them are asked, in one query each.
+pub fn fetch_extras(prs: &mut [Pr], me: &str) -> Result<(), String> {
+    let own = |p: &Pr| p.forge == Forge::Github && p.authored_by(me) && !p.node_id.is_empty();
+    let ids = |want: &dyn Fn(&Pr) -> bool| -> Vec<String> {
+        prs.iter()
+            .filter(|p| own(p) && want(p))
+            .map(|p| p.node_id.clone())
+            .collect()
+    };
+    let with_threads = ids(&|p| p.open_threads > 0);
+    let with_commits = ids(&|p| !p.draft && needs_own_commits(p, me));
+    let (threads, commits) = std::thread::scope(|scope| {
+        let t = scope.spawn(|| fetch_values(&refs(&with_threads), THREAD_FIELDS));
+        let commits = fetch_values(&refs(&with_commits), OWN_COMMIT_FIELDS);
+        let t = t
+            .join()
+            .unwrap_or_else(|_| Err("the thread read panicked".to_string()));
+        (t, commits)
+    });
+    let (threads, commits) = (threads?, commits?);
+    for p in prs.iter_mut() {
+        if let Some(n) = threads.iter().find(|n| n["id"] == p.node_id.as_str()) {
+            p.thread_replies = replies_of(n);
+        }
+        if let Some(n) = commits.iter().find(|n| n["id"] == p.node_id.as_str()) {
+            p.own_commits = own_commits_of(n);
+        }
+    }
+    Ok(())
+}
+
+fn refs(ids: &[String]) -> Vec<&str> {
+    ids.iter().map(String::as_str).collect()
+}
+
+/// The logins in a team of the org. A failed read is an error: a team taken for empty would drop its gating.
+pub fn team_members(org: &str, slug: &str) -> Result<Vec<String>, String> {
+    if !plain_name(org) || !plain_name(slug) {
+        return Err(format!("{org}/{slug} is not a team name"));
+    }
+    let out = gh(&[
+        "api",
+        &format!("orgs/{org}/teams/{slug}/members"),
+        "--paginate",
+        "--jq",
+        ".[].login",
+    ])
+    .map_err(|e| format!("could not list the members of team {slug}: {e}"))?;
+    Ok(out
+        .lines()
+        .map(str::to_string)
+        .filter(|l| !l.is_empty())
+        .collect())
 }
 
 fn searchable_in_org(org: &str, login: &str) -> Result<bool, String> {
@@ -813,6 +924,14 @@ mod fetch_tests {
     use super::*;
 
     #[test]
+    fn the_detail_query_asks_for_the_id_and_the_pr_keeps_it_for_the_extra_reads() {
+        assert!(FIELDS.starts_with("id "));
+        let node: Node =
+            serde_json::from_str(r#"{"id":"PR_7","number":7,"isDraft":false}"#).unwrap();
+        assert_eq!(node.into_pr().node_id, "PR_7");
+    }
+
+    #[test]
     fn a_search_node_gives_the_head_and_how_its_checks_ended() {
         let node: FoundNode = serde_json::from_str(
             r#"{"id":"PR_1","url":"https://example.test/o/r/pull/1","headRefOid":"abc",
@@ -919,6 +1038,77 @@ mod fetch_tests {
     fn an_id_that_could_break_out_of_the_query_is_refused() {
         assert!(nodes_query(&["PR_1\"]){evil"]).is_err());
         assert!(nodes_query(&[""]).is_err());
+    }
+
+    #[test]
+    fn a_thread_node_gives_the_last_commenter_of_each_unresolved_thread() {
+        let node: Value = serde_json::from_str(
+            r#"{"id":"X","reviewThreads":{"nodes":[
+              {"isResolved":false,"comments":{"nodes":[{"author":{"login":"ana","__typename":"User"}}]}},
+              {"isResolved":true,"comments":{"nodes":[{"author":{"login":"ben","__typename":"User"}}]}},
+              {"isResolved":false,"comments":{"nodes":[{"author":{"login":"robo","__typename":"Bot"}}]}},
+              {"isResolved":false,"comments":{"nodes":[{"author":null}]}}]}}"#,
+        )
+        .unwrap();
+        let r = replies_of(&node);
+        let seen: Vec<(&str, bool)> = r.iter().map(|r| (r.author.as_str(), r.bot)).collect();
+        assert_eq!(seen, [("ana", false), ("robo", true), ("", true)]);
+    }
+
+    #[test]
+    fn a_commit_node_marks_a_commit_with_two_parents_as_a_merge() {
+        let node: Value = serde_json::from_str(
+            r#"{"id":"X","commits":{"nodes":[
+              {"commit":{"oid":"a","parents":{"totalCount":1}}},
+              {"commit":{"oid":"m","parents":{"totalCount":2}}}]}}"#,
+        )
+        .unwrap();
+        let c = own_commits_of(&node);
+        assert_eq!((c[0].sha.as_str(), c[0].merge), ("a", false));
+        assert_eq!((c[1].sha.as_str(), c[1].merge), ("m", true));
+    }
+
+    #[test]
+    fn the_extra_query_asks_for_the_last_comment_of_threads_and_the_parent_count_of_commits() {
+        let q = nodes_query_for(&["A1"], THREAD_FIELDS).unwrap();
+        assert!(q.contains("comments(last:1)") && q.contains("author{login __typename}"));
+        assert!(!q.contains("body"), "the text of a comment is not needed");
+        let q = nodes_query_for(&["A1"], OWN_COMMIT_FIELDS).unwrap();
+        assert!(q.contains("parents{totalCount}") && q.contains("commits(last:50)"));
+    }
+
+    #[test]
+    fn own_commits_are_read_only_when_a_review_or_the_last_nudge_is_not_at_the_head() {
+        let review = |commit: &str| Review {
+            author: "ana".into(),
+            commit: commit.into(),
+            ..Review::default()
+        };
+        let mut p = Pr {
+            head: "h".into(),
+            author: "me".into(),
+            reviews: vec![review("h")],
+            ..Pr::default()
+        };
+        assert!(!needs_own_commits(&p, "me"));
+        p.notes.last_nudge_sha = Some("h".into());
+        assert!(!needs_own_commits(&p, "me"));
+        p.notes.last_nudge_sha = Some("old".into());
+        assert!(needs_own_commits(&p, "me"));
+        p.notes.last_nudge_sha = None;
+        p.reviews = vec![review("old")];
+        assert!(needs_own_commits(&p, "me"));
+        p.reviews[0].author = "me".into();
+        assert!(
+            !needs_own_commits(&p, "me"),
+            "the viewer's own review does not count"
+        );
+    }
+
+    #[test]
+    fn a_team_name_that_could_break_out_of_the_path_is_refused() {
+        assert!(team_members("acme", "a/b").is_err());
+        assert!(team_members("acme", "").is_err());
     }
 }
 

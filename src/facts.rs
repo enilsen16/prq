@@ -1,7 +1,8 @@
 //! Facts about each item that need the clock, settings or local notes, added after `classify`.
 
 use crate::classify::{
-    ci_finished, ci_red, human_reviews, last_reply, last_review, Forge, Item, Pr, Turn,
+    ci_finished, ci_red, human_reviews, last_reply, last_review, new_work_since, Forge, Item, Pr,
+    Reply, Turn,
 };
 use crate::github::parse_ref;
 use crate::time;
@@ -26,6 +27,14 @@ pub struct Settings {
     pub nudge_hours: u64,
     /// Reviewers whose login matches are bots, next to GitHub Apps.
     pub bots: Option<Regex>,
+    /// Teams that gate review, with their members. A PR is gated when one of them was asked or has a reviewer.
+    pub gated: Vec<GatedTeam>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GatedTeam {
+    pub slug: String,
+    pub members: Vec<String>,
 }
 
 impl Settings {
@@ -49,6 +58,7 @@ impl Default for Settings {
             named: HashSet::new(),
             nudge_hours: 0,
             bots: None,
+            gated: Vec::new(),
         }
     }
 }
@@ -174,9 +184,9 @@ pub struct NudgeFacts<'a> {
     pub min_hours: u64,
     pub nudge_to: usize,
     pub requested_teams: usize,
-    pub head: &'a str,
     pub last_nudge: Option<&'a str>,
-    pub last_nudge_sha: Option<&'a str>,
+    /// The PR has work of its own since the head the last nudge named. True when that head is unknown.
+    pub moved_since_nudge: bool,
     /// When a person other than the viewer last reviewed.
     pub last_human_review: Option<i64>,
     pub now: i64,
@@ -184,7 +194,7 @@ pub struct NudgeFacts<'a> {
 
 /// A reminder is due when the PR waits on a human, its checks passed, someone has
 /// something new to read, and the last reminder is a day old or a person has reviewed
-/// since it and the head moved.
+/// since it and the PR got work of its own.
 pub fn nudge_due(f: &NudgeFacts) -> bool {
     let waits = matches!(f.turn, Turn::WaitReview | Turn::WaitApproval);
     let first_review = f.turn == Turn::WaitReview && f.reason_code == "no-review";
@@ -193,15 +203,47 @@ pub fn nudge_due(f: &NudgeFacts) -> bool {
     let quiet = match f.last_nudge.and_then(time::epoch) {
         None => true,
         Some(t) => {
-            let moved = f.last_nudge_sha != Some(f.head);
-            f.now - t >= NUDGE_REPEAT_SECS || (moved && f.last_human_review.is_some_and(|r| r > t))
+            f.now - t >= NUDGE_REPEAT_SECS
+                || (f.moved_since_nudge && f.last_human_review.is_some_and(|r| r > t))
         }
     };
     waits && f.ci == "SUCCESS" && f.waiting_hours >= f.min_hours && something_new && quiet
 }
 
+/// Every reviewer has seen the head and none asks for changes, but GitHub has no approval yet.
+/// `latest` holds the state of each person's latest review and whether it covers the head.
+pub fn waits_on_approval(decision: &str, latest: &[(&str, bool)]) -> bool {
+    decision != "APPROVED"
+        && !latest.is_empty()
+        && latest
+            .iter()
+            .all(|(state, fresh)| *fresh && *state != "CHANGES_REQUESTED")
+}
+
+/// Unresolved threads whose last comment is by a person other than the viewer, so the viewer has not answered.
+pub fn threads_waiting(replies: &[Reply], me: &str) -> usize {
+    replies
+        .iter()
+        .filter(|r| !r.bot && !r.author.eq_ignore_ascii_case(me))
+        .count()
+}
+
+/// The gated teams that were asked for a review or have one of the reviewers as a member.
+pub fn gated_by(teams: &[GatedTeam], requested: &[String], reviewers: &[&str]) -> Vec<String> {
+    teams
+        .iter()
+        .filter(|t| {
+            requested.contains(&t.slug)
+                || t.members
+                    .iter()
+                    .any(|m| reviewers.iter().any(|r| r.eq_ignore_ascii_case(m)))
+        })
+        .map(|t| t.slug.clone())
+        .collect()
+}
+
 /// The index of the item each item sits on: same repo, same author, and its base is that item's branch.
-fn parents(items: &[Item]) -> Vec<Option<usize>> {
+pub(crate) fn parents(items: &[Item]) -> Vec<Option<usize>> {
     items
         .iter()
         .map(|i| {
@@ -220,7 +262,7 @@ fn parents(items: &[Item]) -> Vec<Option<usize>> {
 }
 
 /// The chain of items under `i`, nearest first. It stops at a loop.
-fn below(parent: &[Option<usize>], i: usize) -> Vec<usize> {
+pub(crate) fn below(parent: &[Option<usize>], i: usize) -> Vec<usize> {
     let mut out = Vec::new();
     let mut at = i;
     while let Some(p) = parent[at] {
@@ -253,7 +295,7 @@ fn nudge_facts(item: &mut Item, settings: &Settings, me: &str, now: i64) {
     let humans: Vec<_> = human_reviews(pr, me).collect();
     let fresh: HashSet<&str> = humans
         .iter()
-        .filter(|r| r.commit == pr.head)
+        .filter(|r| !new_work_since(pr, &r.commit))
         .map(|r| r.author.as_str())
         .collect();
     let mut to: Vec<String> = Vec::new();
@@ -285,16 +327,37 @@ fn nudge_facts(item: &mut Item, settings: &Settings, me: &str, now: i64) {
         min_hours: settings.nudge_hours,
         nudge_to: to.len(),
         requested_teams: pr.requested_teams.len(),
-        head: &pr.head,
         last_nudge: pr.notes.last_nudge.as_deref(),
-        last_nudge_sha: pr.notes.last_nudge_sha.as_deref(),
+        moved_since_nudge: pr
+            .notes
+            .last_nudge_sha
+            .as_deref()
+            .is_none_or(|sha| new_work_since(pr, sha)),
         last_human_review: humans
             .iter()
             .filter_map(|r| time::epoch(&r.submitted_at))
             .max(),
         now,
     }));
+    let latest: Vec<(&str, bool)> = humans
+        .iter()
+        .map(|r| (r.state.as_str(), fresh.contains(r.author.as_str())))
+        .collect();
+    item.waits_on_approval = Some(waits_on_approval(&pr.decision, &latest));
+    item.fresh_reviewers = humans
+        .iter()
+        .filter(|r| fresh.contains(r.author.as_str()))
+        .map(|r| r.author.clone())
+        .collect();
     item.nudge_to = to;
+}
+
+/// Sets the facts that gate a reply and count the threads that wait on the viewer, on any of the viewer's own PRs.
+fn own_facts(item: &mut Item, settings: &Settings, me: &str) {
+    let pr = &item.pr;
+    item.threads_waiting_on_me = Some(threads_waiting(&pr.thread_replies, me));
+    let reviewers: Vec<&str> = human_reviews(pr, me).map(|r| r.author.as_str()).collect();
+    item.gated_teams = gated_by(&settings.gated, &pr.requested_teams, &reviewers);
 }
 
 /// A layer is nudged only when nothing below it waits on its author: the bottom has to move first.
@@ -320,8 +383,11 @@ pub fn apply(items: &mut [Item], settings: &Settings, me: &str, now: i64) {
             now,
             settings.settle_minutes,
         );
-        if item.pr.forge == Forge::Github && !item.pr.draft && item.pr.authored_by(me) {
-            nudge_facts(item, settings, me, now);
+        if item.pr.forge == Forge::Github && item.pr.authored_by(me) {
+            own_facts(item, settings, me);
+            if !item.pr.draft {
+                nudge_facts(item, settings, me, now);
+            }
         }
         let reviewable =
             item.pr.forge == Forge::Github && !item.pr.draft && !item.pr.authored_by(me);
@@ -639,9 +705,8 @@ mod tests {
             min_hours: 0,
             nudge_to: 0,
             requested_teams: 0,
-            head: "h2",
             last_nudge: None,
-            last_nudge_sha: None,
+            moved_since_nudge: true,
             last_human_review: None,
             now: NOW,
         }
@@ -699,7 +764,6 @@ mod tests {
         let (two_hours, day_old) = (ago(120), ago(25 * 60));
         let base = NudgeFacts {
             last_nudge: Some(&two_hours),
-            last_nudge_sha: Some("h1"),
             ..due()
         };
         assert!(!nudge_due(&base));
@@ -715,7 +779,7 @@ mod tests {
         assert!(nudge_due(&reviewed_after));
         // The same review without new work since the nudge does not reopen it.
         let same_head = NudgeFacts {
-            last_nudge_sha: Some("h2"),
+            moved_since_nudge: false,
             ..reviewed_after
         };
         assert!(!nudge_due(&same_head));
@@ -902,5 +966,144 @@ mod tests {
         assert_eq!(v[1]["stackBelow"], 1);
         assert_eq!(v[1]["stackBottom"], 1);
         assert_eq!(v[1]["reviews"][0]["submittedAt"], "2026-11-20T12:00:00Z");
+    }
+
+    fn review(who: &str, commit: &str, state: &str) -> crate::classify::Review {
+        crate::classify::Review {
+            author: who.into(),
+            commit: commit.into(),
+            state: state.into(),
+            submitted_at: "2026-11-20T12:00:00Z".into(),
+            ..Default::default()
+        }
+    }
+
+    fn own(list: &[(&str, bool)]) -> Vec<crate::classify::OwnCommit> {
+        list.iter()
+            .map(|(sha, merge)| crate::classify::OwnCommit {
+                sha: sha.to_string(),
+                merge: *merge,
+            })
+            .collect()
+    }
+
+    /// Pins the port of the nudge rule: a merge after a review does not make the reviewer a nudge target.
+    #[test]
+    fn a_merge_after_a_review_leaves_the_reviewer_fresh_and_new_work_does_not() {
+        let mut p = mine(1, "a", "main");
+        p.head = "m2".into();
+        p.own_commits = own(&[("c1", false), ("m1", true), ("c2", false), ("m2", true)]);
+        p.reviews = vec![
+            review("ana", "c2", "COMMENTED"),
+            review("ben", "c1", "COMMENTED"),
+        ];
+        let items = stacked(vec![p]);
+        assert_eq!(items[0].fresh_reviewers, vec!["ana"]);
+        assert_eq!(items[0].nudge_to, vec!["ben"]);
+    }
+
+    #[test]
+    fn a_merge_after_the_nudge_is_not_new_work_for_the_reopen_rule() {
+        let two_hours = ago(120);
+        let mut p = mine(1, "a", "main");
+        p.head = "m1".into();
+        p.own_commits = own(&[("c1", false), ("m1", true)]);
+        p.notes = crate::notes::Notes::parse(&format!(
+            r#"{{"lastNudge":"{two_hours}","lastNudgeSha":"c1"}}"#
+        ))
+        .unwrap();
+        // ben reviewed after the nudge and wants another look, but only a merge came after it.
+        p.reviews = vec![review("ben", "c1", "COMMENTED")];
+        p.reviews[0].submitted_at = ago(30);
+        p.requested_teams = vec!["core".into()];
+        assert_eq!(stacked(vec![p.clone()])[0].nudge_due, Some(false));
+        p.own_commits = own(&[("c1", false), ("c2", false), ("m1", true)]);
+        assert_eq!(stacked(vec![p])[0].nudge_due, Some(true));
+    }
+
+    #[test]
+    fn waits_on_approval_needs_every_reviewer_fresh_and_nobody_asking_for_changes() {
+        let fresh = [("COMMENTED", true), ("APPROVED", true)];
+        assert!(waits_on_approval("REVIEW_REQUIRED", &fresh));
+        assert!(waits_on_approval("", &fresh));
+        assert!(!waits_on_approval("APPROVED", &fresh));
+        assert!(!waits_on_approval("REVIEW_REQUIRED", &[]));
+        assert!(!waits_on_approval(
+            "REVIEW_REQUIRED",
+            &[("COMMENTED", true), ("COMMENTED", false)]
+        ));
+        assert!(!waits_on_approval(
+            "REVIEW_REQUIRED",
+            &[("CHANGES_REQUESTED", true)]
+        ));
+    }
+
+    #[test]
+    fn threads_wait_on_the_viewer_unless_the_viewer_or_a_bot_spoke_last() {
+        let reply = |author: &str, bot: bool| Reply {
+            author: author.into(),
+            bot,
+        };
+        let replies = [
+            reply("ana", false),
+            reply("me", false),
+            reply("Me", false),
+            reply("robo", true),
+            reply("ben", false),
+        ];
+        assert_eq!(threads_waiting(&replies, "me"), 2);
+        assert_eq!(threads_waiting(&[], "me"), 0);
+    }
+
+    fn team(slug: &str, members: &[&str]) -> GatedTeam {
+        GatedTeam {
+            slug: slug.into(),
+            members: members.iter().map(|m| m.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_team_gates_a_pr_it_was_asked_for_or_that_one_of_its_members_reviewed() {
+        let teams = [team("core", &["ana"]), team("infra", &["cy"])];
+        let asked = ["infra".to_string()];
+        assert_eq!(gated_by(&teams, &asked, &[]), vec!["infra"]);
+        assert_eq!(gated_by(&teams, &[], &["Ana", "ben"]), vec!["core"]);
+        assert_eq!(gated_by(&teams, &asked, &["ana"]), vec!["core", "infra"]);
+        assert!(gated_by(&teams, &[], &["ben"]).is_empty());
+        assert!(gated_by(&[], &asked, &["ana"]).is_empty());
+    }
+
+    #[test]
+    fn the_new_own_pr_facts_keep_their_names_and_appear_on_drafts_only_where_they_apply() {
+        let mut p = mine(1, "a", "main");
+        p.reviews = vec![review("ana", "h", "COMMENTED")];
+        p.thread_replies = vec![Reply {
+            author: "ana".into(),
+            bot: false,
+        }];
+        p.requested_teams = vec!["core".into()];
+        let mut d = mine(2, "d", "main");
+        d.draft = true;
+        let settings = Settings {
+            gated: vec![team("core", &[])],
+            ..Settings::default()
+        };
+        let mut items: Vec<Item> = vec![p, d]
+            .into_iter()
+            .map(|p| crate::classify::classify(p, "me"))
+            .collect();
+        apply(&mut items, &settings, "me", NOW);
+        let v = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(v["threadsWaitingOnMe"], 1);
+        assert_eq!(v["waitsOnApproval"], true);
+        assert_eq!(v["freshReviewers"], serde_json::json!(["ana"]));
+        assert_eq!(v["gatedTeams"], serde_json::json!(["core"]));
+        let d = serde_json::to_value(&items[1]).unwrap();
+        assert_eq!(d["threadsWaitingOnMe"], 0);
+        assert!(
+            d.get("waitsOnApproval").is_none(),
+            "a draft waits on nobody"
+        );
+        assert!(d.get("freshReviewers").is_none());
     }
 }

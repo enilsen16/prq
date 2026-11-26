@@ -48,6 +48,22 @@ pub struct Comment {
     pub at: String,
 }
 
+/// Who wrote the last comment of an unresolved review thread.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    pub author: String,
+    /// True for anything but a person's account: an app, or a deleted account.
+    pub bot: bool,
+}
+
+/// One commit of the PR's own, which leaves out what the base already has.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OwnCommit {
+    pub sha: String,
+    /// A merge brings in work from the base or from a lower layer of a stack.
+    pub merge: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pr {
@@ -77,6 +93,15 @@ pub struct Pr {
     /// Label names, lower-cased. Only read by the queue rules, so not printed.
     #[serde(skip)]
     pub labels: Vec<String>,
+    /// GitHub's ID for the PR, used to read more fields for it. Not printed.
+    #[serde(skip)]
+    pub node_id: String,
+    /// The last comment of each unresolved thread. Read only for the viewer's own PRs with open threads.
+    #[serde(skip)]
+    pub thread_replies: Vec<Reply>,
+    /// The last commits of the PR itself, oldest first. Read only when a reviewer's commit is not the head.
+    #[serde(skip)]
+    pub own_commits: Vec<OwnCommit>,
     /// When the head commit was made. Empty when the forge does not say.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub head_committed_at: String,
@@ -110,6 +135,9 @@ impl Pr {
         for r in self.reviews.iter_mut().chain(&mut self.changes_requested) {
             r.bot = r.bot || pattern.is_match(&r.author);
         }
+        for r in &mut self.thread_replies {
+            r.bot = r.bot || pattern.is_match(&r.author);
+        }
     }
 
     pub fn size(&self) -> u64 {
@@ -140,6 +168,18 @@ impl Pr {
 /// Reviews by people other than the viewer and bots: the ones that move a PR toward an approval.
 pub fn human_reviews<'a>(p: &'a Pr, me: &'a str) -> impl Iterator<Item = &'a Review> {
     p.reviews.iter().filter(move |r| !r.by(me) && !r.bot)
+}
+
+/// True when the PR has work of its own after `sha`, which is a commit that is not a merge.
+/// A review of the head has seen everything. A commit the list does not hold counts as changed.
+pub fn new_work_since(p: &Pr, sha: &str) -> bool {
+    if sha == p.head {
+        return false;
+    }
+    match p.own_commits.iter().position(|c| c.sha == sha) {
+        Some(at) => p.own_commits[at + 1..].iter().any(|c| !c.merge),
+        None => true,
+    }
 }
 
 /// The latest time the viewer replied on the PR, by review or by comment.
@@ -306,6 +346,20 @@ pub struct Item {
     /// A reminder to the reviewers is due. Set on the viewer's own PRs that wait on review.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nudge_due: Option<bool>,
+    /// Reviewers whose latest review covers the head: no work of the PR's own came after it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fresh_reviewers: Vec<String>,
+    /// Every reviewer has seen the head and none asks for changes, but GitHub has no approval.
+    /// Set on the viewer's own PRs that are not drafts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waits_on_approval: Option<bool>,
+    /// Unresolved review threads whose last comment is by a person other than the viewer.
+    /// Set on the viewer's own GitHub PRs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads_waiting_on_me: Option<usize>,
+    /// The gated teams that requested this review or have a member among the reviewers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gated_teams: Vec<String>,
     /// Where the PR stands in the viewer's review queue: new, updated, or why it is
     /// skipped (wip, claimed, seen, settling, capped). Set on other people's open PRs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -481,6 +535,10 @@ pub fn classify(pr: Pr, me: &str) -> Item {
         waiting_hours: None,
         nudge_to: Vec::new(),
         nudge_due: None,
+        fresh_reviewers: Vec::new(),
+        waits_on_approval: None,
+        threads_waiting_on_me: None,
+        gated_teams: Vec::new(),
         queue: None,
         rank: None,
         large: false,
@@ -563,6 +621,62 @@ mod tests {
             decision: "REVIEW_REQUIRED".into(),
             ..Pr::default()
         }
+    }
+
+    fn commits(list: &[(&str, bool)]) -> Vec<OwnCommit> {
+        list.iter()
+            .map(|(sha, merge)| OwnCommit {
+                sha: sha.to_string(),
+                merge: *merge,
+            })
+            .collect()
+    }
+
+    /// Pins the nudge rule: a merge from the base is not work for a reviewer, a commit of the PR's own is.
+    #[test]
+    fn only_a_commit_that_is_not_a_merge_after_the_reviewed_one_is_new_work() {
+        let mut p = pr("me");
+        p.head = "d".into();
+        p.own_commits = commits(&[("a", false), ("b", false), ("c", true), ("d", true)]);
+        assert!(
+            !new_work_since(&p, "b"),
+            "two merges after it are not new work"
+        );
+        assert!(new_work_since(&p, "a"), "b is the PR's own");
+        assert!(!new_work_since(&p, "d"), "the head has been seen");
+    }
+
+    #[test]
+    fn a_commit_outside_the_list_counts_as_changed_unless_it_is_the_head() {
+        let mut p = pr("me");
+        p.own_commits = commits(&[("x", false)]);
+        assert!(new_work_since(&p, "gone"));
+        assert!(!new_work_since(&p, HEAD), "no list is needed for the head");
+        p.own_commits.clear();
+        assert!(
+            new_work_since(&p, "gone"),
+            "nothing known means changed, as before"
+        );
+    }
+
+    #[test]
+    fn a_thread_reply_by_a_login_that_matches_the_bot_pattern_is_a_bot() {
+        let mut p = pr("me");
+        p.thread_replies = vec![
+            Reply {
+                author: "Review-Helper".into(),
+                bot: false,
+            },
+            Reply {
+                author: "ana".into(),
+                bot: false,
+            },
+        ];
+        p.mark_bots(&regex::Regex::new("(?i)helper").unwrap());
+        assert_eq!(
+            p.thread_replies.iter().map(|r| r.bot).collect::<Vec<_>>(),
+            [true, false]
+        );
     }
 
     #[test]

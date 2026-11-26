@@ -13,13 +13,14 @@ mod searchable;
 mod shadow;
 mod stats;
 mod time;
+mod units;
 mod verdict;
 mod watch;
 
 use classify::{classify, Forge, Item, Pr, Turn};
 use github::{
-    fetch_diff, fetch_one, fetch_prs, fetch_stats, gh, parse_ref, search_authors, DiffFetch,
-    HEAD_FIELDS, ID_FIELDS,
+    fetch_diff, fetch_extras, fetch_one, fetch_prs, fetch_stats, gh, parse_ref, search_authors,
+    team_members, DiffFetch, HEAD_FIELDS, ID_FIELDS,
 };
 use serde::Serialize;
 
@@ -28,7 +29,8 @@ const USAGE: &str = "usage: prq <command> [flags]
 Tells a tool whose turn each open pull request is. Read-only. Output is JSON on stdout.
 
 commands
-  list                 every open PR by you and your team (default)
+  list                 every open PR by you and your team (default). With --units, only
+                       your own PRs, grouped into stacks
   next                 the one PR the viewer should act on next, or null
   pr <ref>             one PR: a URL, owner/repo#123, or repo#123 with --org. A Bitbucket
                        PR is a URL (https://bitbucket.org/ws/repo/pull-requests/1) or bb:ws/repo#1
@@ -91,6 +93,13 @@ flags
   --large N            item.large marks a first review of more than N changed lines, default 1500
   --claim-hours N      a claim in the notes older than this is abandoned, default 3
   --nudge-hours N      a PR of yours must wait this long on reviewers before item.nudgeDue, default 0
+  --units              list: print your own PRs as units instead of items. Reads the GitHub
+                       team members of --gated-teams. --turn and --waiting-on then keep
+                       units by their turn
+  --gated-teams a,b    team slugs of the org whose review gates a PR (env PRQ_GATED_TEAMS):
+                       item.gatedTeams names the ones that were asked or have a member among
+                       the reviewers. Needs a token that may list team members; a team that
+                       cannot be read stops the run
   --bot-pattern RE     reviewers whose login matches RE count as bots, next to GitHub Apps,
                        so their reviews do not move a PR toward approval (env PRQ_BOT_PATTERN)
   --turn a,b           keep only these turns
@@ -146,9 +155,29 @@ output
   item.waitingHours, item.nudgeTo, item.nudgeDue   on your own PRs. nudgeDue: waiting on a
                    human, checks green, someone has something new to read, and the last
                    nudge in the notes is a day old or a person reviewed after it
+  item.freshReviewers   reviewers whose latest review covers the head: the PR has no commit of
+                   its own after it. A merge from the base or from a lower PR of a stack is
+                   not work, so nudgeTo and nudgeDue ignore it too
+  item.waitsOnApproval  on your own PRs that are not drafts: every reviewer has seen the head,
+                   none asks for changes, and GitHub has no approval yet
+  item.threadsWaitingOnMe  on your own PRs: unresolved review threads whose last comment is by
+                   a person other than you (a bot does not count). It does not change the turn
+  item.gatedTeams  the --gated-teams slugs that were asked for a review or have a reviewer
   item.queue       other people's open PRs: new | updated, or why it is skipped: wip | claimed |
                    seen | settling | capped. item.rank orders the new and updated ones,
                    item.large and item.requested are set only when true
+  list --units  {\"viewer\": login, \"units\": [unit]}, ordered by turn, then size. A unit is one of
+                   your PRs or a stack of them, bottom first (a PR whose base is another of
+                   your open PRs' branches sits on it)
+  unit.members     the items, bottom first    unit.bottom   the number of the lowest one
+  unit.blocker     the lowest member that is not ready to merge, or null
+  unit.turn        the turn of the blocker, or merge when every member is ready
+                   unit.waitingOn is its waitingOn, and unit.waitingHours is the blocker's
+  unit.mergeableNow  members that can land now, in order: the ready ones from the bottom
+                   up to the blocker. Empty when the bottom is not ready
+  unit.nudgeDue    numbers of the members with a nudge due
+  unit.oldestDays, unit.totalSize, unit.threadsWaitingOnMe, unit.gatedTeams  summed or joined
+                   over the members
   item.rounds, item.claimedAt, item.lastNudge, item.lastNudgeSha   from the notes, when set
   item.settled     true once the head's checks have finished. A head with no checks at all
                    settles after --settle-minutes. Pending checks never settle
@@ -162,6 +191,25 @@ struct Listing<'a> {
     items: &'a [Item],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     warnings: &'a [String],
+}
+
+#[derive(Serialize)]
+struct UnitListing<'a> {
+    viewer: &'a str,
+    units: &'a [units::Unit],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    warnings: &'a [String],
+}
+
+/// Reads the members of each gated team. A team that cannot be read stops the run: without it a gated PR would look free.
+fn load_gated(org: &str, slugs: &str, settings: &mut facts::Settings) -> Result<(), String> {
+    for slug in slugs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        settings.gated.push(facts::GatedTeam {
+            slug: slug.to_string(),
+            members: team_members(org, slug)?,
+        });
+    }
+    Ok(())
 }
 
 fn age(created: &str) -> String {
@@ -487,6 +535,7 @@ fn run() -> Result<(), String> {
     let (mut once, mut log, mut limit, mut diff_file) =
         (false, None::<String>, None::<usize>, None::<String>);
     let mut sub = None::<String>;
+    let (mut units, mut gated) = (false, std::env::var("PRQ_GATED_TEAMS").unwrap_or_default());
     let mut settings = facts::Settings::default();
     let mut named = Vec::<String>::new();
     let mut bot_pattern = std::env::var("PRQ_BOT_PATTERN")
@@ -566,6 +615,8 @@ fn run() -> Result<(), String> {
                 let v = args.next().ok_or("--named needs PR references")?;
                 named = v.split(',').map(|r| r.trim().to_string()).collect();
             }
+            "--units" => units = true,
+            "--gated-teams" => gated = args.next().ok_or("--gated-teams needs team names")?,
             "--table" => table = true,
             "--yes" => yes = true,
             "--all" => all = true,
@@ -617,6 +668,9 @@ fn run() -> Result<(), String> {
     .contains(&cmd.as_str())
     {
         return Err(format!("unknown command {cmd} (see prq --help)"));
+    }
+    if units && (cmd != "list" || table) {
+        return Err("--units goes with list and prints JSON only".into());
     }
     if cmd == "run" && !once {
         return Err("run needs --once: a scheduler starts it every few minutes".into());
@@ -689,12 +743,15 @@ fn run() -> Result<(), String> {
         }
         let me = github_viewer()?;
         let (owner, repo, number) = parse_ref(&r, &org)?;
-        let pr = noted(
+        load_gated(&owner, &gated, &mut settings)?;
+        let mut pr = [noted(
             fetch_one(&owner, &repo, number)?,
             &dirs,
             &settings,
             &mut Vec::new(),
-        );
+        )];
+        fetch_extras(&mut pr, &me)?;
+        let [pr] = pr;
         let item = finish(classify(pr, &me), &settings, &me);
         if cmd == "approve" {
             return approve(&owner, &repo, &item, yes);
@@ -716,6 +773,9 @@ fn run() -> Result<(), String> {
     } else {
         String::new()
     };
+    if github_on {
+        load_gated(&org, &gated, &mut settings)?;
+    }
     let open = "is:pr is:open archived:false";
     let peers: Vec<&str> = team
         .split(',')
@@ -905,11 +965,12 @@ fn run() -> Result<(), String> {
         searches.push(("@me", open.to_string()));
         let (ids, found) = search_authors(&org, &repos, &searches, ID_FIELDS, usize::MAX)?;
         let mut found = found;
-        let items = fetch_prs(&ids)?
+        let mut prs: Vec<Pr> = fetch_prs(&ids)?
             .into_iter()
             .map(|p| noted(p, &dirs, &settings, &mut found))
-            .map(|p| classify(p, &me))
             .collect();
+        fetch_extras(&mut prs, &me)?;
+        let items = prs.into_iter().map(|p| classify(p, &me)).collect();
         Ok((items, found))
     };
     let bitbucket_items = || -> Result<(Vec<Item>, String), String> {
@@ -945,7 +1006,28 @@ fn run() -> Result<(), String> {
         bb_name.as_str()
     };
     print_warnings(&warnings);
-    facts::apply(&mut items, &settings, &me, time::now_secs());
+    let now = time::now_secs();
+    facts::apply(&mut items, &settings, &me, now);
+    if units {
+        let own = items
+            .into_iter()
+            .filter(|i| i.pr.forge == Forge::Github && i.pr.authored_by(&me))
+            .collect();
+        let mut list = units::build(own, now);
+        list.retain(|u| {
+            (turns.is_empty() || turns.iter().any(|t| t == u.turn.name()))
+                && waiting_on.as_deref().is_none_or(|w| w == u.waiting_on)
+        });
+        println!(
+            "{}",
+            to_json(&UnitListing {
+                viewer,
+                units: &list,
+                warnings: &warnings,
+            })?
+        );
+        return Ok(());
+    }
     items.retain(|i| {
         (turns.is_empty() || turns.iter().any(|t| t == i.turn.name()))
             && waiting_on.as_deref().is_none_or(|w| w == i.waiting_on)

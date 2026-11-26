@@ -40,6 +40,7 @@ PRQ_TEAM = "login1,login2"
 | `PRQ_REPOS` | Repositories to scan when GitHub search cannot list an author across the org. |
 | `PRQ_BITBUCKET_REPOS` | Bitbucket repositories, as `workspace/repo`. Without it, Bitbucket is not read. |
 | `PRQ_BITBUCKET_TEAM` | Bitbucket account IDs that count as the team. |
+| `PRQ_GATED_TEAMS` | Team slugs whose review gates a pull request. See Units. |
 | `PRQ_WATCH_FILE` | Your watch rules. See below. |
 | `PRQ_SHADOW_LOG` | The log that `prq run` appends to. |
 | `AWS_BEARER_TOKEN_BEDROCK` | The key for the judge model. Only `run`, `shadow replay` and `judge` use it. |
@@ -70,6 +71,23 @@ Each item has a `turn`, and `waitingOn` says who acts.
 | `author` | `wait-author`, `draft` |
 
 On `re-review`, `lastReviewedSha` and `compare` point at the diff since your last review.
+
+### Units
+
+`prq list --units` prints your own pull requests as units. A unit is one pull request, or a stack: a pull request whose base is the branch of another of your open pull requests sits on that one. Members are listed bottom first.
+
+```sh
+prq list --units --gated-teams core,infra
+```
+
+- `blocker` is the lowest member that is not ready to merge, and the unit's `turn` is that member's turn. A unit whose members are all ready has the turn `merge`.
+- `mergeableNow` lists the members that can land now, in order: the ready ones from the bottom up to the blocker.
+- `nudgeDue` lists the members with a nudge due. A layer is held back while a layer below it waits on you.
+- `gatedTeams` names the teams of `--gated-teams` that were asked for a review or have a member among the reviewers. Team members are read from GitHub on each run, and a team that cannot be read stops the run.
+
+Each item also carries `freshReviewers`, `waitsOnApproval`, `threadsWaitingOnMe` and `gatedTeams`. `threadsWaitingOnMe` counts unresolved review threads whose last comment is by a person other than you. It is a fact only and does not change the turn.
+
+A merge from the base or from a lower pull request of a stack is not new work: it does not make a reviewer's last review stale, and it does not restart the wait after a nudge.
 
 ## Watch rules
 
