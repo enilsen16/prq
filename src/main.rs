@@ -1,4 +1,5 @@
-//! prq tells other tools whose turn each open pull request is. It only reads from GitHub.
+//! prq tells other tools whose turn each open pull request is. It only reads, from GitHub and Bitbucket.
+mod bitbucket;
 mod classify;
 mod describe;
 mod diff;
@@ -11,7 +12,7 @@ mod time;
 mod verdict;
 mod watch;
 
-use classify::{classify, Item, Pr, Turn};
+use classify::{classify, Forge, Item, Pr, Turn};
 use github::{fetch_diff, fetch_one, fetch_prs, gh, parse_ref, search_authors_ids, DiffFetch};
 use serde::Serialize;
 
@@ -22,15 +23,17 @@ Tells a tool whose turn each open pull request is. Read-only. Output is JSON on 
 commands
   list                 every open PR by you and your team (default)
   next                 the one PR the viewer should act on next, or null
-  pr <ref>             one PR: a URL, owner/repo#123, or repo#123 with --org
+  pr <ref>             one PR: a URL, owner/repo#123, or repo#123 with --org. A Bitbucket
+                       PR is a URL (https://bitbucket.org/ws/repo/pull-requests/1) or bb:ws/repo#1
   describe <ref>       what one PR changes, read from its diff: areas, symbols, tests,
                        the split of code and tests, and the watch topics it hits
   watch                the team's PRs that hit a watch topic. Open PRs by default,
                        or merged ones with --since
   approve <ref>        approve one PR at its head commit, only when its turn is approve.
                        Without --yes it reports what it would do. Exit status 2 when refused.
+                       GitHub only: a Bitbucket reference is refused and nothing is called.
 
-shadow approver (records what it would approve, never writes to GitHub)
+shadow approver (GitHub only, records what it would approve, never writes to GitHub)
   run --once           judge each open team PR whose CI finished on a head with no log
                        line yet, and append one line per PR to the log
   shadow replay --since YYYY-MM-DD [--limit N]
@@ -56,6 +59,13 @@ flags
   --team a,b           logins whose PRs the viewer reviews (env PRQ_TEAM)
   --repos a,b          repositories to scan when GitHub search cannot list an
                        author across the org (env PRQ_REPOS)
+  --bitbucket-repos a,b
+                       Bitbucket repositories (workspace/repo) that list, next and
+                       watch scan, next to GitHub. Without them nothing changes
+                       (env PRQ_BITBUCKET_REPOS)
+  --bitbucket-team a,b
+                       Bitbucket account IDs whose PRs count as the team's
+                       (env PRQ_BITBUCKET_TEAM)
   --turn a,b           keep only these turns
   --waiting-on WHO     keep only viewer, reviewer or author
   --table              print a table for a person instead of JSON
@@ -68,9 +78,15 @@ flags
 
 output
   list  {\"viewer\": login, \"items\": [item]}     next, pr  item or null
-  describe  {repo, number, title, author, url, head, files, additions, deletions,
+  item.forge       github | bitbucket. On Bitbucket, people are compared by account ID
+                   (item.authorId, reviews[].authorId) and item.repo is the repository name
+  Bitbucket is read through the `bb` CLI, with GET requests only. Its pull requests have no
+  review objects, so a review is a person's latest approval, change request or comment, and
+  its commit is the head at that moment, read from the history.
+  watch --since does not cover Bitbucket, whose listing has no merge date.
+  describe  {forge, repo, number, title, author, url, head, files, additions, deletions,
              split, areas, symbols, testsAdded, claim, topics, watch}
-  watch     {\"checked\": n, \"items\": [{repo, number, title, author, url, additions,
+  watch     {\"checked\": n, \"items\": [{forge, repo, number, title, author, url, additions,
              deletions, topics}]}   topics: [{name, files, evidence: [{file, line?}]}]
   run, shadow replay
             {checked, skipped, judged, verdicts: {verdict: n}, reasons: {code: n},
@@ -220,6 +236,7 @@ fn load_rules(explicit: Option<String>) -> Result<watch::Rules, String> {
 
 #[derive(Serialize)]
 struct Described<'a> {
+    forge: Forge,
     repo: &'a str,
     number: u64,
     title: &'a str,
@@ -232,6 +249,7 @@ struct Described<'a> {
 
 #[derive(Serialize)]
 struct Watched {
+    forge: Forge,
     repo: String,
     number: u64,
     title: String,
@@ -250,22 +268,37 @@ struct WatchList {
     warnings: Vec<String>,
 }
 
+/// The diff of a PR from whichever forge holds it.
+fn fetch_pr_diff(org: &str, pr: &Pr) -> DiffFetch {
+    match pr.forge {
+        Forge::Github => fetch_diff(org, &pr.repo, pr.number),
+        Forge::Bitbucket => match bitbucket::parse_ref(&pr.url) {
+            Ok(r) => bitbucket::fetch_diff(&r),
+            Err(e) => DiffFetch::Failed(e),
+        },
+    }
+}
+
 /// Fetches the diffs a few at a time, because one `gh` call per PR is slow in series.
-/// A diff GitHub refuses as too large skips that PR and names it in the warnings.
+/// A diff its forge refuses as too large skips that PR and names it in the warnings.
 fn watch_prs(
     org: &str,
     prs: Vec<Pr>,
     rules: &watch::Rules,
     all: bool,
 ) -> Result<WatchList, String> {
-    let results = parallel::parallel_map(&prs, 8, |pr| fetch_diff(org, &pr.repo, pr.number));
+    let results = parallel::parallel_map(&prs, 8, |pr| fetch_pr_diff(org, pr));
     let mut items = Vec::new();
     let mut warnings = Vec::new();
     for (pr, r) in prs.iter().zip(results) {
         let files = match r? {
             DiffFetch::TooLarge(_) => {
+                let forge = match pr.forge {
+                    Forge::Github => "GitHub",
+                    Forge::Bitbucket => "Bitbucket",
+                };
                 warnings.push(format!(
-                    "skipped {}: GitHub refused its diff as too large",
+                    "skipped {}: {forge} refused its diff as too large",
                     pr.url
                 ));
                 continue;
@@ -274,14 +307,23 @@ fn watch_prs(
         };
         let topics = rules.hits(&files);
         if all || !topics.is_empty() {
+            let (additions, deletions) = match pr.forge {
+                Forge::Github => (pr.additions, pr.deletions),
+                // The Bitbucket listing has no line counts, and the diff is already in hand.
+                Forge::Bitbucket => (
+                    files.iter().map(|f| f.added.len() as u64).sum(),
+                    files.iter().map(|f| f.removed.len() as u64).sum(),
+                ),
+            };
             items.push(Watched {
+                forge: pr.forge,
                 repo: pr.repo.clone(),
                 number: pr.number,
                 title: pr.title.clone(),
                 author: pr.author.clone(),
                 url: pr.url.clone(),
-                additions: pr.additions,
-                deletions: pr.deletions,
+                additions,
+                deletions,
                 topics,
             });
         }
@@ -340,6 +382,26 @@ fn to_json<T: Serialize>(v: &T) -> Result<String, String> {
     serde_json::to_string(v).map_err(|e| e.to_string())
 }
 
+/// Why `approve` will not touch this reference, if it will not. Approving is GitHub only.
+fn approve_refusal(r: &str) -> Option<String> {
+    bitbucket::is_ref(r).then(|| {
+        "approve works on GitHub pull requests only. prq never writes to Bitbucket, and nothing was called".to_string()
+    })
+}
+
+fn github_viewer() -> Result<String, String> {
+    Ok(gh(&["api", "user", "-q", ".login"])?.trim().to_string())
+}
+
+fn show(item: &Item, table: bool) -> Result<(), String> {
+    if table {
+        print_table(std::slice::from_ref(item));
+    } else {
+        println!("{}", to_json(item)?);
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1).peekable();
     let mut cmd = "list".to_string();
@@ -351,6 +413,8 @@ fn run() -> Result<(), String> {
     let mut org = std::env::var("PRQ_ORG").unwrap_or_default();
     let mut team = std::env::var("PRQ_TEAM").unwrap_or_default();
     let mut repos = std::env::var("PRQ_REPOS").unwrap_or_default();
+    let mut bb_repos = std::env::var("PRQ_BITBUCKET_REPOS").unwrap_or_default();
+    let mut bb_team = std::env::var("PRQ_BITBUCKET_TEAM").unwrap_or_default();
     let (mut turns, mut waiting_on, mut table) = (Vec::<String>::new(), None::<String>, false);
     let mut pr_ref = None;
     let mut yes = false;
@@ -363,6 +427,10 @@ fn run() -> Result<(), String> {
             "--org" => org = args.next().ok_or("--org needs a value")?,
             "--repos" => repos = args.next().ok_or("--repos needs a value")?,
             "--team" => team = args.next().ok_or("--team needs a value")?,
+            "--bitbucket-repos" => {
+                bb_repos = args.next().ok_or("--bitbucket-repos needs a value")?
+            }
+            "--bitbucket-team" => bb_team = args.next().ok_or("--bitbucket-team needs a value")?,
             "--turn" => {
                 let v = args.next().ok_or("--turn needs a value")?;
                 turns = v.split(',').map(|s| s.trim().to_string()).collect();
@@ -422,6 +490,12 @@ fn run() -> Result<(), String> {
     if cmd == "run" && !once {
         return Err("run needs --once: a scheduler starts it every few minutes".into());
     }
+    if cmd == "approve" {
+        if let Some(why) = pr_ref.as_deref().and_then(approve_refusal) {
+            eprintln!("prq: {why}");
+            std::process::exit(2);
+        }
+    }
     let sub = sub.unwrap_or_default();
     if cmd == "shadow" && !["replay", "report"].contains(&sub.as_str()) {
         return Err("shadow needs replay or report (see prq --help)".into());
@@ -443,17 +517,25 @@ fn run() -> Result<(), String> {
 
     if cmd == "describe" {
         let r = pr_ref.ok_or("this command needs a PR reference")?;
-        let (owner, repo, number) = parse_ref(&r, &org)?;
         let rules = load_rules(watch_file)?;
-        let pr = fetch_one(&owner, &repo, number)?;
-        let facts = describe::describe(
-            &pr.title,
-            &fetch_diff(&owner, &repo, number).files()?,
-            &rules,
-        );
+        let (pr, diff) = if bitbucket::is_ref(&r) {
+            let target = bitbucket::parse_ref(&r)?;
+            (
+                bitbucket::fetch_light(&target)?,
+                bitbucket::fetch_diff(&target),
+            )
+        } else {
+            let (owner, repo, number) = parse_ref(&r, &org)?;
+            (
+                fetch_one(&owner, &repo, number)?,
+                fetch_diff(&owner, &repo, number),
+            )
+        };
+        let facts = describe::describe(&pr.title, &diff.files()?, &rules);
         println!(
             "{}",
             to_json(&Described {
+                forge: pr.forge,
                 repo: &pr.repo,
                 number: pr.number,
                 title: &pr.title,
@@ -466,26 +548,36 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let me = gh(&["api", "user", "-q", ".login"])?.trim().to_string();
-
     if cmd == "pr" || cmd == "approve" {
         let r = pr_ref.ok_or("this command needs a PR reference")?;
+        if bitbucket::is_ref(&r) {
+            let target = bitbucket::parse_ref(&r)?;
+            let (me, _) = bitbucket::viewer()?;
+            return show(&classify(bitbucket::fetch_one(&target)?, &me), table);
+        }
+        let me = github_viewer()?;
         let (owner, repo, number) = parse_ref(&r, &org)?;
         let item = classify(fetch_one(&owner, &repo, number)?, &me);
         if cmd == "approve" {
             return approve(&owner, &repo, &item, yes);
         }
-        if table {
-            print_table(std::slice::from_ref(&item));
-        } else {
-            println!("{}", to_json(&item)?);
-        }
-        return Ok(());
+        return show(&item, table);
     }
 
-    if org.is_empty() || team.is_empty() {
+    let bb_repos = bitbucket::parse_repos(&bb_repos)?;
+    let bb_team = bitbucket::parse_team(&bb_team);
+    // GitHub is scanned when it is set up. With only Bitbucket set up, it is left out.
+    let github_on = !org.is_empty() && !team.is_empty();
+    let github_only = matches!(cmd.as_str(), "run" | "shadow");
+    let bitbucket_only = !bb_repos.is_empty() && !github_only && org.is_empty() && team.is_empty();
+    if !github_on && !bitbucket_only {
         return Err("set --org and --team, or PRQ_ORG and PRQ_TEAM".into());
     }
+    let me = if github_on {
+        github_viewer()?
+    } else {
+        String::new()
+    };
     let open = "is:pr is:open archived:false";
     let peers: Vec<&str> = team
         .split(',')
@@ -554,7 +646,28 @@ fn run() -> Result<(), String> {
             Some(date) => format!("is:pr is:merged merged:>={date} archived:false"),
             None => format!("{open} draft:false"),
         };
-        let prs = peer_prs(&filters, usize::MAX, &mut warnings)?;
+        let mut prs = if github_on {
+            peer_prs(&filters, usize::MAX, &mut warnings)?
+        } else {
+            Vec::new()
+        };
+        if !bb_repos.is_empty() {
+            if since.is_some() {
+                warnings.push(
+                    "Bitbucket is not scanned with --since: its listing has no merge date".into(),
+                );
+            } else {
+                let (id, _) = bitbucket::viewer()?;
+                let peers: Vec<String> = bb_team.iter().filter(|t| **t != id).cloned().collect();
+                let listed = bitbucket::list_open(&bb_repos)?;
+                prs.extend(
+                    listed
+                        .into_iter()
+                        .filter(|l| bitbucket::ready_peer(&l.pr, &peers))
+                        .map(|l| bitbucket::light(&l.workspace, &l.repo, l.pr)),
+                );
+            }
+        }
         let mut list = watch_prs(&org, prs, &rules, all)?;
         warnings.append(&mut list.warnings);
         print_warnings(&warnings);
@@ -563,15 +676,53 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    // The team's and the viewer's pull requests go into one fetch, so their details load together.
-    let mut searches = peer_searches(&format!("{open} draft:false"));
-    searches.push(("@me", open.to_string()));
-    let (ids, mut found) = search_authors_ids(&org, &repos, &searches, usize::MAX)?;
+    // The two forges are scanned at once. On GitHub the team's and the viewer's pull
+    // requests go into one fetch, so their details load together.
+    let github_items = || -> Result<(Vec<Item>, Vec<String>), String> {
+        if !github_on {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut searches = peer_searches(&format!("{open} draft:false"));
+        searches.push(("@me", open.to_string()));
+        let (ids, found) = search_authors_ids(&org, &repos, &searches, usize::MAX)?;
+        let items = fetch_prs(&ids)?
+            .into_iter()
+            .map(|p| classify(p, &me))
+            .collect();
+        Ok((items, found))
+    };
+    let bitbucket_items = || -> Result<(Vec<Item>, String), String> {
+        if bb_repos.is_empty() {
+            return Ok((Vec::new(), String::new()));
+        }
+        let (id, name) = bitbucket::viewer()?;
+        let listed: Vec<_> = bitbucket::list_open(&bb_repos)?
+            .into_iter()
+            .filter(|l| bitbucket::wanted(&l.pr, &id, &bb_team))
+            .collect();
+        let items = bitbucket::fetch_details(listed)?
+            .into_iter()
+            .map(|p| classify(p, &id))
+            .collect();
+        Ok((items, name))
+    };
+    let (github, bitbucket) = std::thread::scope(|scope| {
+        let bb = scope.spawn(bitbucket_items);
+        let gh = github_items();
+        let bb = bb
+            .join()
+            .unwrap_or_else(|_| Err("the Bitbucket scan panicked".to_string()));
+        (gh, bb)
+    });
+    let (mut items, mut found) = github?;
+    let (bb_items, bb_name) = bitbucket?;
+    items.extend(bb_items);
     warnings.append(&mut found);
-    let mut items: Vec<Item> = fetch_prs(&ids)?
-        .into_iter()
-        .map(|p| classify(p, &me))
-        .collect();
+    let viewer = if github_on {
+        me.as_str()
+    } else {
+        bb_name.as_str()
+    };
     print_warnings(&warnings);
     items.retain(|i| {
         (turns.is_empty() || turns.iter().any(|t| t == i.turn.name()))
@@ -592,7 +743,7 @@ fn run() -> Result<(), String> {
         println!(
             "{}",
             to_json(&Listing {
-                viewer: &me,
+                viewer,
                 items: &items,
                 warnings: &warnings,
             })?
@@ -605,5 +756,28 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("prq: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::approve_refusal;
+
+    #[test]
+    fn approve_refuses_a_bitbucket_reference_without_calling_anything() {
+        for r in [
+            "bb:ws/repo#7",
+            "https://bitbucket.org/ws/repo/pull-requests/7",
+        ] {
+            let why = approve_refusal(r).expect(r);
+            assert!(why.contains("GitHub") && why.contains("nothing was called"));
+        }
+    }
+
+    #[test]
+    fn approve_leaves_github_references_alone() {
+        for r in ["https://github.com/o/r/pull/7", "o/r#7", "r#7"] {
+            assert_eq!(approve_refusal(r), None);
+        }
     }
 }
