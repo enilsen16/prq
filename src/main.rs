@@ -12,7 +12,7 @@ mod verdict;
 mod watch;
 
 use classify::{classify, Item, Pr, Turn};
-use github::{fetch_diff, fetch_one, gh, parse_ref, search, search_author, DiffFetch};
+use github::{fetch_diff, fetch_one, fetch_prs, gh, parse_ref, search_authors_ids, DiffFetch};
 use serde::Serialize;
 
 const USAGE: &str = "usage: prq <command> [flags]
@@ -504,17 +504,15 @@ fn run() -> Result<(), String> {
         })
         .collect();
     let mut warnings = Vec::new();
+    let peer_searches = |filters: &str| -> Vec<(&str, String)> {
+        peers.iter().map(|l| (*l, filters.to_string())).collect()
+    };
     let peer_prs =
         |filters: &str, limit: usize, warnings: &mut Vec<String>| -> Result<Vec<Pr>, String> {
-            let mut prs: Vec<Pr> = Vec::new();
-            for login in &peers {
-                for pr in search_author(&org, &repos, filters, login, limit, warnings)? {
-                    if !prs.iter().any(|p| p.url == pr.url) {
-                        prs.push(pr);
-                    }
-                }
-            }
-            Ok(prs)
+            let (ids, mut found) =
+                search_authors_ids(&org, &repos, &peer_searches(filters), limit)?;
+            warnings.append(&mut found);
+            fetch_prs(&ids)
         };
 
     if cmd == "run" {
@@ -564,15 +562,15 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let mut items: Vec<Item> = peer_prs(&format!("{open} draft:false"), usize::MAX, &mut warnings)?
+    // The team's and the viewer's pull requests go into one fetch, so their details load together.
+    let mut searches = peer_searches(&format!("{open} draft:false"));
+    searches.push(("@me", open.to_string()));
+    let (ids, mut found) = search_authors_ids(&org, &repos, &searches, usize::MAX)?;
+    warnings.append(&mut found);
+    let mut items: Vec<Item> = fetch_prs(&ids)?
         .into_iter()
         .map(|p| classify(p, &me))
         .collect();
-    items.extend(
-        search(&format!("org:{org} {open} author:{me}"), usize::MAX)?
-            .into_iter()
-            .map(|p| classify(p, &me)),
-    );
     print_warnings(&warnings);
     items.retain(|i| {
         (turns.is_empty() || turns.iter().any(|t| t == i.turn.name()))

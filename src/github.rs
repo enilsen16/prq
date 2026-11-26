@@ -270,14 +270,84 @@ fn search_pages<T: DeserializeOwned>(
     Ok((nodes, true))
 }
 
-/// At most `limit` pull requests, in the order the query sorts them.
-pub fn search(q: &str, limit: usize) -> Result<Vec<Pr>, String> {
-    let (nodes, _) = search_pages::<Node>(q, FIELDS, 30, usize::MAX, limit)?;
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct IdNode {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct NodesData {
+    nodes: Vec<Option<Node>>,
+}
+
+/// How many pull requests one detail query asks for, and how many run at once.
+const DETAIL_BATCH: usize = 20;
+const DETAIL_WORKERS: usize = 12;
+
+/// The node IDs of at most `limit` pull requests, in the order the query sorts them.
+///
+/// GitHub spends about as long on each pull request's full fields whatever the
+/// page size, and search pages can only be read one after another. So a search
+/// asks for bare IDs, which is fast, and `fetch_prs` reads the fields in parallel.
+pub fn search_ids(q: &str, limit: usize) -> Result<Vec<String>, String> {
+    let (nodes, _) = search_pages::<IdNode>(q, "id", 100, usize::MAX, limit)?;
     Ok(nodes
         .into_iter()
-        .filter(|n| !n.url.is_empty())
-        .map(Node::into_pr)
+        .map(|n| n.id)
+        .filter(|id| !id.is_empty())
         .collect())
+}
+
+/// The IDs with repeats dropped, keeping the first place each one appears.
+fn unique_ids(ids: &[String]) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::new();
+    ids.iter()
+        .map(String::as_str)
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
+/// The IDs go into the query text, so anything but a plain node ID is refused.
+fn nodes_query(ids: &[&str]) -> Result<String, String> {
+    if let Some(bad) = ids.iter().find(|id| {
+        id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-=".contains(c))
+    }) {
+        return Err(format!("GitHub returned an unexpected node ID {bad:?}"));
+    }
+    let list: Vec<String> = ids.iter().map(|id| format!("\"{id}\"")).collect();
+    Ok(format!(
+        "query=query{{nodes(ids:[{}]){{... on PullRequest{{{FIELDS}}}}}}}",
+        list.join(",")
+    ))
+}
+
+/// Reads the full fields of each pull request, a batch at a time on a few
+/// workers. The result keeps the order of `ids`, and one failed batch fails the
+/// call, so a caller never mistakes a partial answer for the whole list.
+pub fn fetch_prs(ids: &[String]) -> Result<Vec<Pr>, String> {
+    let ids = unique_ids(ids);
+    let batches: Vec<&[&str]> = ids.chunks(DETAIL_BATCH).collect();
+    let fetched = parallel_map(&batches, DETAIL_WORKERS, |batch| {
+        let query = nodes_query(batch)?;
+        let data = graphql::<NodesData>(&["-f", &query])?;
+        Ok::<Vec<Pr>, String>(
+            data.nodes
+                .into_iter()
+                .flatten()
+                .filter(|n| !n.url.is_empty())
+                .map(Node::into_pr)
+                .collect(),
+        )
+    });
+    let mut prs = Vec::with_capacity(ids.len());
+    for batch in fetched {
+        prs.extend(batch??);
+    }
+    Ok(prs)
 }
 
 /// Splits a PR reference into owner, repo and number.
@@ -378,17 +448,17 @@ fn searchable_in_org(org: &str, login: &str) -> Result<bool, String> {
     }
 }
 
-/// One author's pull requests: org-wide when GitHub allows it, else repo by repo.
-pub fn search_author(
+/// The IDs of one author's pull requests: org-wide when GitHub allows it, else repo by repo.
+fn search_author_ids(
     org: &str,
     repos: &[String],
     filters: &str,
     login: &str,
     limit: usize,
     warnings: &mut Vec<String>,
-) -> Result<Vec<Pr>, String> {
+) -> Result<Vec<String>, String> {
     if login == "@me" || searchable_in_org(org, login)? {
-        return search(&format!("org:{org} {filters} author:{login}"), limit);
+        return search_ids(&format!("org:{org} {filters} author:{login}"), limit);
     }
     if repos.is_empty() {
         warnings.push(format!(
@@ -396,12 +466,39 @@ pub fn search_author(
         ));
         return Ok(Vec::new());
     }
-    let mut prs = Vec::new();
-    for chunk in repos.chunks(6) {
+    let chunks: Vec<&[String]> = repos.chunks(6).collect();
+    let found = parallel_map(&chunks, chunks.len(), |chunk| {
         let scope: String = chunk.iter().map(|r| format!("repo:{r} ")).collect();
-        prs.extend(search(&format!("{scope}{filters} author:{login}"), limit)?);
+        search_ids(&format!("{scope}{filters} author:{login}"), limit)
+    });
+    let mut ids = Vec::new();
+    for chunk in found {
+        ids.extend(chunk??);
     }
-    Ok(prs)
+    Ok(ids)
+}
+
+/// The IDs for several (author, filters) searches, run at once because they do
+/// not depend on each other. Returns the IDs in the order of `searches`, and
+/// any warnings.
+pub fn search_authors_ids(
+    org: &str,
+    repos: &[String],
+    searches: &[(&str, String)],
+    limit: usize,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let found = parallel_map(searches, searches.len(), |(login, filters)| {
+        let mut warnings = Vec::new();
+        search_author_ids(org, repos, filters, login, limit, &mut warnings)
+            .map(|ids| (ids, warnings))
+    });
+    let (mut ids, mut warnings) = (Vec::new(), Vec::new());
+    for one in found {
+        let (i, w) = one??;
+        ids.extend(i);
+        warnings.extend(w);
+    }
+    Ok((ids, warnings))
 }
 
 /// GitHub names go into the query text, so anything but a plain name is refused.
@@ -497,6 +594,33 @@ pub fn fetch_laters(
         laters.insert(repo, nodes.iter().filter_map(report::later).collect());
     }
     Ok((laters, capped))
+}
+
+#[cfg(test)]
+mod fetch_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_ids_are_fetched_once_in_first_seen_order() {
+        let ids: Vec<String> = ["b", "a", "b", "c", "a"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(unique_ids(&ids), vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn a_detail_query_names_each_id_and_the_full_fields() {
+        let q = nodes_query(&["PR_kwDOAbc123", "PR_kwDO-_x="]).unwrap();
+        assert!(q.starts_with("query=query{nodes(ids:[\"PR_kwDOAbc123\",\"PR_kwDO-_x=\"])"));
+        assert!(q.contains("headRefOid"));
+    }
+
+    #[test]
+    fn an_id_that_could_break_out_of_the_query_is_refused() {
+        assert!(nodes_query(&["PR_1\"]){evil"]).is_err());
+        assert!(nodes_query(&[""]).is_err());
+    }
 }
 
 #[cfg(test)]
