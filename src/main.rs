@@ -3,6 +3,7 @@ mod classify;
 mod describe;
 mod diff;
 mod judge;
+mod parallel;
 mod report;
 mod shadow;
 mod verdict;
@@ -594,52 +595,35 @@ fn search_author(
     Ok(prs)
 }
 
-/// Fetches each diff on its own thread, a few at a time, because one `gh` call per PR is slow in series.
+/// Fetches the diffs a few at a time, because one `gh` call per PR is slow in series.
 fn watch_prs(
     org: &str,
     prs: Vec<Pr>,
     rules: &watch::Rules,
     all: bool,
 ) -> Result<WatchList, String> {
-    let checked = prs.len();
+    let results = parallel::parallel_map(&prs, 8, |pr| {
+        let files = pr_diff(org, &pr.repo, pr.number)?;
+        Ok(Watched {
+            repo: pr.repo.clone(),
+            number: pr.number,
+            title: pr.title.clone(),
+            author: pr.author.clone(),
+            url: pr.url.clone(),
+            additions: pr.additions,
+            deletions: pr.deletions,
+            topics: rules.hits(&files),
+        })
+    });
     let mut items = Vec::new();
-    for chunk in prs.chunks(8) {
-        let results: Vec<Result<Watched, String>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|pr| {
-                    scope.spawn(move || {
-                        let files = pr_diff(org, &pr.repo, pr.number)?;
-                        Ok(Watched {
-                            repo: pr.repo.clone(),
-                            number: pr.number,
-                            title: pr.title.clone(),
-                            author: pr.author.clone(),
-                            url: pr.url.clone(),
-                            additions: pr.additions,
-                            deletions: pr.deletions,
-                            topics: rules.hits(&files),
-                        })
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err("a diff fetch panicked".to_string()))
-                })
-                .collect()
-        });
-        for r in results {
-            let w = r?;
-            if all || !w.topics.is_empty() {
-                items.push(w);
-            }
+    for r in results {
+        let w = r.and_then(|w| w)?;
+        if all || !w.topics.is_empty() {
+            items.push(w);
         }
     }
     Ok(WatchList {
-        checked,
+        checked: prs.len(),
         items,
         warnings: Vec::new(),
     })
@@ -681,7 +665,8 @@ fn read_optional(path: &str) -> Result<String, String> {
 }
 
 /// Judges each pull request that has no log line for its current state, a few
-/// at a time, and appends a line per pull request as each group finishes.
+/// at a time, and appends its line as soon as it is judged. A refused key stops
+/// the pull requests not yet started.
 fn shadow_batch(
     prs: Vec<Pr>,
     rules: &watch::Rules,
@@ -690,6 +675,7 @@ fn shadow_batch(
     source: &'static str,
 ) -> Result<shadow::Summary, String> {
     use std::io::Write;
+    use std::sync::Mutex;
     let token = bedrock_token(rules)?;
     let seen = shadow::seen(&shadow::read_log(&read_optional(log)?));
     let mut summary = shadow::Summary {
@@ -714,49 +700,48 @@ fn shadow_batch(
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log)
         .map_err(|e| format!("cannot open {log}: {e}"))?;
+    let file = Mutex::new(file);
+    let fatal: Mutex<Option<String>> = Mutex::new(None);
     let ask = |j: &judge::Judge, d: &str| j.ask(d, &token);
-    for chunk in todo.chunks(4) {
-        let results: Vec<Result<shadow::LogLine, String>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|(pr, not_ready)| {
-                    let ask = &ask;
-                    scope.spawn(move || {
-                        let ready = not_ready.is_empty();
-                        let full = shadow::full_repo(pr);
-                        let (owner, name) = full.split_once('/').unwrap_or(("", &pr.repo));
-                        let raw = ready.then(|| pr_diff_text(owner, name, pr.number));
-                        shadow::evaluate(pr, not_ready, raw, rules, ask, source)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err("a shadow check panicked".to_string()))
-                })
-                .collect()
+    let stop = |e: String| {
+        fatal.lock().unwrap().get_or_insert(e);
+    };
+    let lines = parallel::parallel_map(&todo, 4, |(pr, not_ready)| {
+        if fatal.lock().unwrap().is_some() {
+            return None;
+        }
+        let ready = not_ready.is_empty();
+        let full = shadow::full_repo(pr);
+        let (owner, name) = full.split_once('/').unwrap_or(("", &pr.repo));
+        let raw = ready.then(|| pr_diff_text(owner, name, pr.number));
+        let line = match shadow::evaluate(pr, not_ready, raw, rules, &ask, source) {
+            Ok(line) => line,
+            Err(e) => {
+                stop(e);
+                return None;
+            }
+        };
+        let written = to_json(&line).and_then(|text| {
+            writeln!(file.lock().unwrap(), "{text}").map_err(|e| format!("cannot write {log}: {e}"))
         });
-        let mut fatal = None;
-        for r in results {
-            match r {
-                Ok(line) => {
-                    writeln!(file, "{}", to_json(&line)?)
-                        .map_err(|e| format!("cannot write {log}: {e}"))?;
-                    summary.add(&line);
-                }
-                Err(e) => fatal = Some(e),
+        match written {
+            Ok(()) => Some(line),
+            Err(e) => {
+                stop(e);
+                None
             }
         }
-        if let Some(e) = fatal {
-            return Err(e);
-        }
+    });
+    if let Some(e) = fatal.into_inner().unwrap() {
+        return Err(e);
+    }
+    for line in lines {
+        summary.add(&line?.ok_or("a shadow check stopped early")?);
     }
     Ok(summary)
 }
