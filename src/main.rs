@@ -424,11 +424,16 @@ pub(crate) fn epoch(ts: &str) -> Option<i64> {
     Some(days * 86_400 + h * 3_600 + mi * 60 + s)
 }
 
-fn age(created: &str) -> String {
-    let now = SystemTime::now()
+/// Seconds since the epoch, now.
+pub(crate) fn now_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn age(created: &str) -> String {
+    let now = now_secs();
     match epoch(created) {
         Some(t) if now - t < 48 * 3_600 => format!("{}h", (now - t).max(0) / 3_600),
         Some(t) => format!("{}d", (now - t) / 86_400),
@@ -436,7 +441,8 @@ fn age(created: &str) -> String {
     }
 }
 
-fn clip(s: &str, n: usize) -> String {
+/// Cuts `s` to at most `n` characters, marking a cut with an ellipsis.
+pub(crate) fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         return s.to_string();
     }
@@ -787,10 +793,10 @@ fn shadow_batch(
         if fatal.lock().unwrap().is_some() {
             return None;
         }
-        let ready = not_ready.is_empty();
-        let full = shadow::full_repo(pr);
-        let (owner, name) = full.split_once('/').unwrap_or(("", &pr.repo));
-        let raw = ready.then(|| fetch_diff(owner, name, pr.number));
+        let raw = not_ready.is_empty().then(|| match parse_ref(&pr.url, "") {
+            Ok((owner, name, number)) => fetch_diff(&owner, &name, number),
+            Err(e) => DiffFetch::Failed(e),
+        });
         let line = match shadow::evaluate(pr, not_ready, raw, rules, &ask, source) {
             Ok(line) => line,
             Err(e) => {
@@ -959,6 +965,12 @@ fn shadow_report(log: &str, rules: &watch::Rules, limit: usize) -> Result<report
     r.log = log.to_string();
     r.follow_up_scan_capped = capped;
     Ok(r)
+}
+
+fn print_warnings(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("prq: warning: {w}");
+    }
 }
 
 fn to_json<T: Serialize>(v: &T) -> Result<String, String> {
@@ -1150,9 +1162,7 @@ fn run() -> Result<(), String> {
             .into_iter()
             .filter(|p| ["SUCCESS", "FAILURE", "ERROR"].contains(&p.ci.as_str()))
             .collect();
-        for w in &warnings {
-            eprintln!("prq: warning: {w}");
-        }
+        print_warnings(&warnings);
         let summary = shadow_batch(prs, &rules, true, &log_path(log), "run")?;
         println!("{}", to_json(&summary)?);
         return Ok(());
@@ -1170,9 +1180,7 @@ fn run() -> Result<(), String> {
         )?;
         prs.sort_by(|a, b| b.created.cmp(&a.created));
         prs.truncate(limit);
-        for w in &warnings {
-            eprintln!("prq: warning: {w}");
-        }
+        print_warnings(&warnings);
         let path = log.unwrap_or_else(|| state_file("replay.jsonl"));
         let summary = shadow_batch(prs, &rules, false, &path, "replay")?;
         println!("{}", to_json(&summary)?);
@@ -1188,9 +1196,7 @@ fn run() -> Result<(), String> {
         let prs = peer_prs(&filters, usize::MAX, &mut warnings)?;
         let mut list = watch_prs(&org, prs, &rules, all)?;
         warnings.append(&mut list.warnings);
-        for w in &warnings {
-            eprintln!("prq: warning: {w}");
-        }
+        print_warnings(&warnings);
         list.warnings = warnings;
         println!("{}", to_json(&list)?);
         return Ok(());
@@ -1205,9 +1211,7 @@ fn run() -> Result<(), String> {
             .into_iter()
             .map(|p| classify(p, &me)),
     );
-    for w in &warnings {
-        eprintln!("prq: warning: {w}");
-    }
+    print_warnings(&warnings);
     items.retain(|i| {
         (turns.is_empty() || turns.iter().any(|t| t == i.turn.name()))
             && waiting_on.as_deref().is_none_or(|w| w == i.waiting_on)

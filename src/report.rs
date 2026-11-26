@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, HashMap};
 pub const FOLLOW_UP_DAYS: i64 = 14;
 
 /// What happened to one judged pull request.
-#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
     pub repo: String,
     pub number: u64,
@@ -25,7 +24,6 @@ pub struct Outcome {
 }
 
 /// A merged pull request that might fix or revert an earlier one.
-#[derive(Clone, Debug, PartialEq)]
 pub struct Later {
     pub number: u64,
     pub url: String,
@@ -129,10 +127,10 @@ pub fn is_follow_up(p: &Outcome, l: &Later, rules: &Rules) -> bool {
     title.starts_with("fix")
         && l.files
             .iter()
-            .any(|f| rules.kind(f) != "generated" && p.files.contains(f))
+            .any(|f| p.files.contains(f) && rules.kind(f) != "generated")
 }
 
-#[derive(Debug, Default, Serialize, PartialEq)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerdictStats {
     pub count: usize,
@@ -145,13 +143,13 @@ pub struct VerdictStats {
     pub median_hours_to_approval: Option<f64>,
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Serialize)]
 pub struct FollowUp {
     pub url: String,
     pub by: Vec<String>,
 }
 
-#[derive(Debug, Default, Serialize, PartialEq)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
     pub log: String,
@@ -164,13 +162,18 @@ pub struct Report {
 }
 
 /// The last line for each pull request wins, since a later head supersedes an earlier one.
+/// Lines keep the order of each pull request's last line.
 pub fn latest(log: &[Logged]) -> Vec<Logged> {
-    let mut by_url: Vec<Logged> = Vec::new();
-    for l in log {
-        by_url.retain(|e| e.url != l.url);
-        by_url.push(l.clone());
-    }
-    by_url
+    let last: HashMap<&str, usize> = log
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.url.as_str(), i))
+        .collect();
+    log.iter()
+        .enumerate()
+        .filter(|(i, l)| last[l.url.as_str()] == *i)
+        .map(|(_, l)| l.clone())
+        .collect()
 }
 
 fn median(mut v: Vec<f64>) -> Option<f64> {

@@ -9,9 +9,8 @@ use crate::watch::Rules;
 use crate::DiffFetch;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogLine {
     pub time: String,
@@ -36,7 +35,7 @@ pub struct LogLine {
 
 /// The fields a later run needs back from the log. Unknown fields are ignored so
 /// old logs stay readable when the line grows.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Logged {
     pub url: String,
@@ -76,12 +75,11 @@ pub fn already_judged(seen: &HashSet<String>, pr: &Pr, not_ready: &[&str]) -> bo
 }
 
 /// owner/name, read from the URL because search results carry only the name.
-pub fn full_repo(pr: &Pr) -> String {
-    pr.url
-        .strip_prefix("https://github.com/")
-        .and_then(|p| p.split("/pull/").next())
-        .unwrap_or(&pr.repo)
-        .to_string()
+fn full_repo(pr: &Pr) -> String {
+    match crate::parse_ref(&pr.url, "") {
+        Ok((owner, name, _)) => format!("{owner}/{name}"),
+        Err(_) => pr.repo.clone(),
+    }
 }
 
 /// Works out one verdict. `ask` is only called when nothing else already sends
@@ -175,7 +173,7 @@ pub fn evaluate(
     })
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
     pub checked: usize,
@@ -233,12 +231,8 @@ pub fn format_utc(secs: i64) -> String {
     )
 }
 
-pub fn now_utc() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    format_utc(secs)
+fn now_utc() -> String {
+    format_utc(crate::now_secs())
 }
 
 #[cfg(test)]

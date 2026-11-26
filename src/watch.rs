@@ -1,5 +1,6 @@
 //! Watch rules: which changed files and lines make a pull request worth a look.
 
+use crate::clip;
 use crate::diff::FileDiff;
 use crate::judge::{Judge, JudgeConfig, Question};
 use regex::Regex;
@@ -122,13 +123,8 @@ fn any(patterns: &[Regex], text: &str) -> bool {
     patterns.iter().any(|p| p.is_match(text))
 }
 
-fn clip(line: &str) -> String {
-    let line = line.trim();
-    if line.chars().count() <= 160 {
-        return line.to_string();
-    }
-    line.chars().take(159).chain(std::iter::once('…')).collect()
-}
+/// Matched lines are cut to this many characters in the evidence.
+const MAX_LINE: usize = 160;
 
 impl Rules {
     pub fn from_toml(text: &str) -> Result<Rules, String> {
@@ -230,8 +226,8 @@ impl Rules {
             return None;
         }
         let line = match (added, removed) {
-            (Some(a), _) => format!("+{}", clip(a)),
-            (None, Some(r)) => format!("-{}", clip(r)),
+            (Some(a), _) => format!("+{}", clip(a.trim(), MAX_LINE)),
+            (None, Some(r)) => format!("-{}", clip(r.trim(), MAX_LINE)),
             (None, None) => return None,
         };
         Some(Evidence {

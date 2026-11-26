@@ -4,13 +4,14 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Evidence is for a person to trace a call, so a few short entries are enough.
 const MAX_EVIDENCE: usize = 10;
 const MAX_TEXT: usize = 300;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JudgeConfig {
     pub provider: String,
@@ -33,20 +34,19 @@ fn default_max_tokens() -> u32 {
     2_500
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Question {
     pub key: String,
     pub ask: String,
 }
 
-#[derive(Clone, Debug)]
 pub struct Judge {
     pub config: JudgeConfig,
     pub questions: Vec<Question>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Answers {
     /// One answer per question, in the order the questions were asked.
     pub flags: Vec<(String, bool)>,
@@ -67,11 +67,11 @@ impl Serialize for Answers {
 
 /// The parts of a Converse response the judge needs.
 #[derive(Debug, PartialEq)]
-pub struct Reply {
-    pub text: String,
-    pub stop: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+struct Reply {
+    text: String,
+    stop: String,
+    input_tokens: u64,
+    output_tokens: u64,
 }
 
 pub struct Asked {
@@ -81,14 +81,7 @@ pub struct Asked {
 }
 
 fn clip(s: &str) -> String {
-    let s = s.trim();
-    if s.chars().count() <= MAX_TEXT {
-        return s.to_string();
-    }
-    s.chars()
-        .take(MAX_TEXT - 1)
-        .chain(std::iter::once('…'))
-        .collect()
+    crate::clip(s.trim(), MAX_TEXT)
 }
 
 impl Judge {
@@ -129,7 +122,7 @@ impl Judge {
         Ok(Judge { config, questions })
     }
 
-    pub fn system_prompt(&self) -> String {
+    fn system_prompt(&self) -> String {
         let mut s = String::from("You read one pull request diff. ");
         if !self.config.context.trim().is_empty() {
             s.push_str(self.config.context.trim());
@@ -149,7 +142,7 @@ impl Judge {
         s
     }
 
-    pub fn request_body(&self, diff: &str) -> Value {
+    fn request_body(&self, diff: &str) -> Value {
         json!({
             "system": [{"text": self.system_prompt()}],
             "messages": [{"role": "user", "content": [{"text": format!("Diff:\n{diff}")}]}],
@@ -157,7 +150,7 @@ impl Judge {
         })
     }
 
-    pub fn url(&self) -> String {
+    fn url(&self) -> String {
         let model: String = self
             .config
             .model
@@ -268,13 +261,16 @@ fn tail(text: &str) -> String {
 
 /// Error bodies can carry account numbers, so they are masked and cut short.
 fn scrub(s: &str) -> String {
-    let s = Regex::new("[0-9]{12}").unwrap().replace_all(s, "<acct>");
+    static ACCOUNT: OnceLock<Regex> = OnceLock::new();
+    let s = ACCOUNT
+        .get_or_init(|| Regex::new("[0-9]{12}").unwrap())
+        .replace_all(s, "<acct>");
     s.chars().take(200).collect()
 }
 
 /// Reads a Converse response. Reasoning models send thinking blocks before the
 /// answer, so only text blocks count.
-pub fn parse_reply(body: &str) -> Result<Reply, String> {
+fn parse_reply(body: &str) -> Result<Reply, String> {
     let v: Value =
         serde_json::from_str(body).map_err(|e| format!("model response is not JSON: {e}"))?;
     let blocks = v["output"]["message"]["content"]
@@ -291,7 +287,7 @@ pub fn parse_reply(body: &str) -> Result<Reply, String> {
 
 /// Accepts one JSON object with exactly the asked keys, optionally inside a code
 /// fence. Anything else fails, so a confused or steered model cannot pass a change.
-pub fn parse_answer(reply: &Reply, keys: &[&str]) -> Result<Answers, String> {
+fn parse_answer(reply: &Reply, keys: &[&str]) -> Result<Answers, String> {
     if reply.stop != "end_turn" && reply.stop != "stop_sequence" {
         return Err(format!("answer was cut off (stop reason {:?})", reply.stop));
     }
