@@ -93,7 +93,8 @@ output
                    approved | no-review | head-moved | reviewed-at-head
                    changes-request-stale
   item.blockedBy   reviewers whose change request still blocks the merge
-  item.mergeState  GitHub's verdict: CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE
+    item.mergeState  GitHub's verdict (CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE). Only `prq pr` returns it:
+                   it is slow to compute, so `list` and `next` leave it out
   item.lastReviewedSha, item.compare   set on re-review: review only that diff
 
 exit status: 0 on success, 1 on error (message on stderr)";

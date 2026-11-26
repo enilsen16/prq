@@ -27,6 +27,7 @@ pub struct Pr {
     pub open_threads: usize,
     pub reviews: Vec<Review>,
     /// GitHub's own verdict on whether the PR can merge now, such as CLEAN or BLOCKED.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub merge_state: String,
     /// Reviewers whose standing verdict is an approval.
     pub approved_by: Vec<String>,

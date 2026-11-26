@@ -12,8 +12,12 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::process::Command;
 
+/// GitHub takes about three times as long to work out `mergeStateStatus` as all
+/// the other fields together, so only a single-PR lookup asks for it.
+const MERGE_STATE_FIELD: &str = "mergeStateStatus";
+
 const FIELDS: &str =
-    "number title url isDraft additions deletions changedFiles createdAt headRefOid reviewDecision mergeable mergeStateStatus \
+    "number title url isDraft additions deletions changedFiles createdAt headRefOid reviewDecision mergeable \
 author{login} repository{name} \
 commits(last:1){nodes{commit{statusCheckRollup{state}}}} \
 latestReviews(first:30){nodes{state author{login __typename} commit{oid}}} \
@@ -371,7 +375,7 @@ pub fn parse_ref(r: &str, org: &str) -> Result<(String, String, u64), String> {
 
 pub fn fetch_one(owner: &str, repo: &str, number: u64) -> Result<Pr, String> {
     let query = format!(
-        "query=query($o:String!,$r:String!,$n:Int!){{repository(owner:$o,name:$r){{pullRequest(number:$n){{{FIELDS}}}}}}}"
+        "query=query($o:String!,$r:String!,$n:Int!){{repository(owner:$o,name:$r){{pullRequest(number:$n){{{FIELDS} {MERGE_STATE_FIELD}}}}}}}"
     );
     let (o, r, n) = (
         format!("o={owner}"),
@@ -457,8 +461,23 @@ fn search_author_ids(
     limit: usize,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<String>, String> {
-    if login == "@me" || searchable_in_org(org, login)? {
-        return search_ids(&format!("org:{org} {filters} author:{login}"), limit);
+    let org_wide = || search_ids(&format!("org:{org} {filters} author:{login}"), limit);
+    if login == "@me" {
+        return org_wide();
+    }
+    // The org-wide search runs while GitHub is asked if it can see this author, so the check costs no extra time.
+    let (searchable, found) = std::thread::scope(|scope| {
+        let check = scope.spawn(|| searchable_in_org(org, login));
+        let found = org_wide();
+        (
+            check
+                .join()
+                .unwrap_or_else(|_| Err("the author check panicked".to_string())),
+            found,
+        )
+    });
+    if searchable? {
+        return found;
     }
     if repos.is_empty() {
         warnings.push(format!(
