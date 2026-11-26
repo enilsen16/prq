@@ -3,6 +3,7 @@ mod bitbucket;
 mod classify;
 mod describe;
 mod diff;
+mod facts;
 mod github;
 mod judge;
 mod parallel;
@@ -70,6 +71,8 @@ flags
   --bitbucket-team a,b
                        Bitbucket account IDs whose PRs count as the team's
                        (env PRQ_BITBUCKET_TEAM)
+  --settle-minutes N   how long a head with no checks sits before it is settled, default 20
+                       (env PRQ_SETTLE_MINUTES)
   --turn a,b           keep only these turns
   --waiting-on WHO     keep only viewer, reviewer or author
   --table              print a table for a person instead of JSON
@@ -116,6 +119,9 @@ output
     item.mergeState  GitHub's verdict (CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE). Only `prq pr` returns it:
                    it is slow to compute, so `list` and `next` leave it out
   item.lastReviewedSha, item.compare   set on re-review: review only that diff
+  item.settled     true once the head's checks have finished. A head with no checks at all
+                   settles after --settle-minutes. Pending checks never settle
+  item.headCommittedAt   when the head commit was made (GitHub)
 
 exit status: 0 on success, 1 on error (message on stderr)";
 
@@ -397,6 +403,14 @@ fn github_viewer() -> Result<String, String> {
     Ok(gh(&["api", "user", "-q", ".login"])?.trim().to_string())
 }
 
+/// Adds the facts that need the clock and the settings to a freshly classified item.
+fn finish(item: Item, settings: &facts::Settings) -> Item {
+    let mut items = [item];
+    facts::apply(&mut items, settings, time::now_secs());
+    let [item] = items;
+    item
+}
+
 fn show(item: &Item, table: bool) -> Result<(), String> {
     if table {
         print_table(std::slice::from_ref(item));
@@ -426,6 +440,10 @@ fn run() -> Result<(), String> {
     let (mut once, mut log, mut limit, mut diff_file) =
         (false, None::<String>, None::<usize>, None::<String>);
     let mut sub = None::<String>;
+    let mut settings = facts::Settings::default();
+    if let Ok(v) = std::env::var("PRQ_SETTLE_MINUTES") {
+        settings.settle_minutes = facts::Settings::number("PRQ_SETTLE_MINUTES", &v)?;
+    }
     while let Some(a) = args.next() {
         match a.as_str() {
             "--org" => org = args.next().ok_or("--org needs a value")?,
@@ -451,6 +469,10 @@ fn run() -> Result<(), String> {
                     return Err(format!("unknown --waiting-on {v}"));
                 }
                 waiting_on = Some(v);
+            }
+            "--settle-minutes" => {
+                let v = args.next().ok_or("--settle-minutes needs a number")?;
+                settings.settle_minutes = facts::Settings::number("--settle-minutes", &v)?;
             }
             "--table" => table = true,
             "--yes" => yes = true,
@@ -557,11 +579,12 @@ fn run() -> Result<(), String> {
         if bitbucket::is_ref(&r) {
             let target = bitbucket::parse_ref(&r)?;
             let (me, _) = bitbucket::viewer()?;
-            return show(&classify(bitbucket::fetch_one(&target)?, &me), table);
+            let item = classify(bitbucket::fetch_one(&target)?, &me);
+            return show(&finish(item, &settings), table);
         }
         let me = github_viewer()?;
         let (owner, repo, number) = parse_ref(&r, &org)?;
-        let item = classify(fetch_one(&owner, &repo, number)?, &me);
+        let item = finish(classify(fetch_one(&owner, &repo, number)?, &me), &settings);
         if cmd == "approve" {
             return approve(&owner, &repo, &item, yes);
         }
@@ -616,7 +639,6 @@ fn run() -> Result<(), String> {
         let rules = load_rules(watch_file)?;
         let log = shadow::log_path(log);
         // A head whose checks are still running gets judged on a later run, once they finish.
-        let finished = |ci: &str| ["SUCCESS", "FAILURE", "ERROR"].contains(&ci);
         let (found, mut w) = search_authors(
             &org,
             &repos,
@@ -630,11 +652,11 @@ fn run() -> Result<(), String> {
         let settled = shadow::settled(&log)?;
         let (done, open): (Vec<_>, Vec<_>) = found
             .into_iter()
-            .filter(|f| finished(&f.ci))
+            .filter(|f| classify::ci_finished(&f.ci))
             .partition(|f| settled.contains(&shadow::head_key(&f.url, &f.head)));
         let prs: Vec<Pr> = fetch_prs(&open)?
             .into_iter()
-            .filter(|p| finished(&p.ci))
+            .filter(|p| classify::ci_finished(&p.ci))
             .collect();
         print_warnings(&warnings);
         let mut summary = shadow::batch(prs, &rules, true, &log, "run")?;
@@ -747,6 +769,7 @@ fn run() -> Result<(), String> {
         bb_name.as_str()
     };
     print_warnings(&warnings);
+    facts::apply(&mut items, &settings, time::now_secs());
     items.retain(|i| {
         (turns.is_empty() || turns.iter().any(|t| t == i.turn.name()))
             && waiting_on.as_deref().is_none_or(|w| w == i.waiting_on)

@@ -199,6 +199,9 @@ pub struct Item {
     /// Link to the diff between that commit and the head.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compare: Option<String>,
+    /// The head's checks have finished, so nobody is still pushing or waiting on them.
+    /// Set by `facts::apply`, because it needs the clock and the settings.
+    pub settled: bool,
 }
 
 type Verdict = (Turn, &'static str, String);
@@ -231,6 +234,11 @@ fn stale_change_request(p: &Pr) -> Option<Verdict> {
         ),
     };
     Some((Turn::WaitReview, "changes-request-stale", reason))
+}
+
+/// True once the head's checks have reached a final state. Pending is not final.
+pub fn ci_finished(ci: &str) -> bool {
+    matches!(ci, "SUCCESS" | "FAILURE" | "ERROR")
 }
 
 /// One reason a PR cannot be approved yet.
@@ -341,6 +349,7 @@ pub fn classify(pr: Pr, me: &str) -> Item {
         reason,
         last_reviewed_sha,
         compare,
+        settled: false,
     }
 }
 
