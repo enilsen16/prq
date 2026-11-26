@@ -177,45 +177,62 @@ fn stale_change_request(p: &Pr) -> Option<Verdict> {
     Some((Turn::WaitReview, "changes-request-stale", reason))
 }
 
-/// Names what the author must address before anyone can approve.
-fn blocker(p: &Pr) -> Option<(&'static str, String)> {
-    if p.mergeable == "CONFLICTING" {
-        Some(("conflicts", "merge conflicts".into()))
-    } else if p.ci == "FAILURE" || p.ci == "ERROR" {
-        Some(("ci-red", "CI red".into()))
-    } else if changes_requested_at_head(p) {
-        Some(("changes-requested", "changes requested".into()))
-    } else if p.open_threads > 0 {
-        Some(("open-threads", format!("{} open threads", p.open_threads)))
-    } else {
-        None
-    }
+/// One reason a PR cannot be approved yet.
+struct Blocker {
+    code: &'static str,
+    text: String,
+    /// Counts only for the shadow check, which treats anything short of green CI
+    /// or a known merge state as not ready. `classify` handles drafts on its own.
+    strict: bool,
 }
 
-/// Every reason the PR cannot be approved yet. Unlike `blocker` it lists them all
-/// and treats anything short of green CI or a known merge state as not ready.
-pub fn not_ready(p: &Pr) -> Vec<&'static str> {
-    let mut codes = Vec::new();
+/// Every blocker, in a fixed order. One list keeps `blocker` and `not_ready` in step.
+fn blockers(p: &Pr) -> Vec<Blocker> {
+    let mut out = Vec::new();
+    let mut add = |code, text: &str, strict| {
+        out.push(Blocker {
+            code,
+            text: text.to_string(),
+            strict,
+        })
+    };
     if p.draft {
-        codes.push("draft");
+        add("draft", "draft", true);
     }
     match p.mergeable.as_str() {
         "MERGEABLE" => {}
-        "CONFLICTING" => codes.push("conflicts"),
-        _ => codes.push("mergeable-unknown"),
+        "CONFLICTING" => add("conflicts", "merge conflicts", false),
+        _ => add("mergeable-unknown", "merge state unknown", true),
     }
     match p.ci.as_str() {
         "SUCCESS" => {}
-        "FAILURE" | "ERROR" => codes.push("ci-red"),
-        _ => codes.push("ci-pending"),
+        "FAILURE" | "ERROR" => add("ci-red", "CI red", false),
+        _ => add("ci-pending", "CI not green yet", true),
     }
     if changes_requested_at_head(p) {
-        codes.push("changes-requested");
+        add("changes-requested", "changes requested", false);
     }
     if p.open_threads > 0 {
-        codes.push("open-threads");
+        add(
+            "open-threads",
+            &format!("{} open threads", p.open_threads),
+            false,
+        );
     }
-    codes
+    out
+}
+
+/// Names what the author must address before anyone can approve.
+fn blocker(p: &Pr) -> Option<(&'static str, String)> {
+    blockers(p)
+        .into_iter()
+        .find(|b| !b.strict)
+        .map(|b| (b.code, b.text))
+}
+
+/// Every reason the PR cannot be approved yet, strict ones included.
+pub fn not_ready(p: &Pr) -> Vec<&'static str> {
+    blockers(p).into_iter().map(|b| b.code).collect()
 }
 
 /// Decides whose turn a PR is from GitHub state alone, as seen by `me`.
@@ -384,6 +401,32 @@ mod tests {
         );
         p.changes_requested[0].commit = "older".into();
         assert!(!not_ready(&p).contains(&"changes-requested"));
+    }
+
+    #[test]
+    fn blocker_is_the_first_non_strict_entry_and_not_ready_is_all_of_them() {
+        let mut p = pr("peer");
+        p.draft = true;
+        p.mergeable = "UNKNOWN".into();
+        p.ci = "PENDING".into();
+        p.open_threads = 3;
+        let all = blockers(&p);
+        let strict: Vec<&str> = all.iter().filter(|b| b.strict).map(|b| b.code).collect();
+        assert_eq!(strict, vec!["draft", "mergeable-unknown", "ci-pending"]);
+        assert_eq!(
+            not_ready(&p),
+            vec!["draft", "mergeable-unknown", "ci-pending", "open-threads"]
+        );
+        assert_eq!(blocker(&p), Some(("open-threads", "3 open threads".into())));
+        p.mergeable = "CONFLICTING".into();
+        p.ci = "ERROR".into();
+        assert_eq!(blocker(&p), Some(("conflicts", "merge conflicts".into())));
+        p.mergeable = "MERGEABLE".into();
+        assert_eq!(blocker(&p), Some(("ci-red", "CI red".into())));
+        p.ci = "SUCCESS".into();
+        p.open_threads = 0;
+        assert_eq!(blocker(&p), None);
+        assert_eq!(not_ready(&p), vec!["draft"]);
     }
 
     fn rev(author: &str, commit: &str) -> Vec<Review> {
