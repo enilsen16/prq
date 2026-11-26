@@ -11,14 +11,15 @@ mod parallel;
 mod report;
 mod searchable;
 mod shadow;
+mod stats;
 mod time;
 mod verdict;
 mod watch;
 
 use classify::{classify, Forge, Item, Pr, Turn};
 use github::{
-    fetch_diff, fetch_one, fetch_prs, gh, parse_ref, search_authors, DiffFetch, HEAD_FIELDS,
-    ID_FIELDS,
+    fetch_diff, fetch_one, fetch_prs, fetch_stats, gh, parse_ref, search_authors, DiffFetch,
+    HEAD_FIELDS, ID_FIELDS,
 };
 use serde::Serialize;
 
@@ -35,6 +36,9 @@ commands
                        the split of code and tests, and the watch topics it hits
   watch                the team's PRs that hit a watch topic. Open PRs by default,
                        or merged ones with --since
+  stats                numbers for the team's PRs merged since a date: hours to first
+                       review and to approval, review posts, threads and commits per
+                       PR, reverts, and open PRs behind a change request. GitHub only.
   approve <ref>        approve one PR at its head commit, only when its turn is approve.
                        Without --yes it reports what it would do. Exit status 2 when refused.
                        GitHub only: a Bitbucket reference is refused and nothing is called.
@@ -92,7 +96,9 @@ flags
   --turn a,b           keep only these turns
   --waiting-on WHO     keep only viewer, reviewer or author
   --table              print a table for a person instead of JSON
-  --since YYYY-MM-DD   watch, shadow replay: look at PRs merged on or after this date
+  --since YYYY-MM-DD   watch, shadow replay, stats: look at PRs merged on or after this
+                       date. stats defaults to seven days ago.
+  --append PATH        stats: also append the output as one line to this file
   --all                watch: also list PRs that hit no topic
   --watch-file PATH    watch rules (env PRQ_WATCH_FILE, then ./watch.local.toml,
                        then ~/.config/prq/watch.toml, then built-in defaults)
@@ -500,6 +506,7 @@ fn run() -> Result<(), String> {
     if let Ok(v) = std::env::var("PRQ_SETTLE_MINUTES") {
         settings.settle_minutes = facts::Settings::number("PRQ_SETTLE_MINUTES", &v)?;
     }
+    let mut append = None::<String>;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--org" => org = args.next().ok_or("--org needs a value")?,
@@ -562,6 +569,7 @@ fn run() -> Result<(), String> {
             "--table" => table = true,
             "--yes" => yes = true,
             "--all" => all = true,
+            "--append" => append = Some(args.next().ok_or("--append needs a path")?),
             "--since" => since = Some(args.next().ok_or("--since needs a date")?),
             "--watch-file" => watch_file = Some(args.next().ok_or("--watch-file needs a path")?),
             "--once" => once = true,
@@ -604,7 +612,7 @@ fn run() -> Result<(), String> {
         settings.named.insert(format!("{o}/{name}#{n}"));
     }
     if ![
-        "list", "next", "pr", "approve", "describe", "watch", "run", "shadow", "judge",
+        "list", "next", "pr", "approve", "describe", "watch", "run", "shadow", "judge", "stats",
     ]
     .contains(&cmd.as_str())
     {
@@ -698,7 +706,7 @@ fn run() -> Result<(), String> {
     let bb_team = bitbucket::parse_team(&bb_team);
     // GitHub is scanned when it is set up. With only Bitbucket set up, it is left out.
     let github_on = !org.is_empty() && !team.is_empty();
-    let github_only = matches!(cmd.as_str(), "run" | "shadow");
+    let github_only = matches!(cmd.as_str(), "run" | "shadow" | "stats");
     let bitbucket_only = !bb_repos.is_empty() && !github_only && org.is_empty() && team.is_empty();
     if !github_on && !bitbucket_only {
         return Err("set --org and --team, or PRQ_ORG and PRQ_TEAM".into());
@@ -766,6 +774,69 @@ fn run() -> Result<(), String> {
         summary.checked += done.len();
         summary.skipped += done.len();
         println!("{}", to_json(&summary)?);
+        return Ok(());
+    }
+
+    if cmd == "stats" {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs() as i64;
+        let at = time::format_utc(now);
+        let since = since.unwrap_or_else(|| time::format_utc(now - 7 * 86400)[..10].to_string());
+        let with_me = |filters: String| {
+            let mut s = peer_searches(&filters);
+            s.push(("@me", filters));
+            s
+        };
+        // The merged window and the open queue do not depend on each other, so both are read at once.
+        let (merged, open) = std::thread::scope(|scope| {
+            let merged = scope.spawn(|| {
+                let filters = format!("is:pr is:merged merged:>={since} archived:false");
+                let (found, w) =
+                    search_authors(&org, &repos, &with_me(filters), ID_FIELDS, usize::MAX)?;
+                Ok::<_, String>((fetch_stats(&found)?, w))
+            });
+            let open = (|| {
+                let (found, _) = search_authors(
+                    &org,
+                    &repos,
+                    &with_me(format!("{open} draft:false")),
+                    ID_FIELDS,
+                    usize::MAX,
+                )?;
+                fetch_prs(&found)
+            })();
+            let merged = merged
+                .join()
+                .unwrap_or_else(|_| Err("the merged scan panicked".to_string()));
+            (merged, open)
+        });
+        let (nodes, mut found) = merged?;
+        warnings.append(&mut found);
+        print_warnings(&warnings);
+        let samples: Vec<stats::Sample> = nodes.iter().map(stats::sample).collect();
+        let out = to_json(&stats::build(
+            at,
+            since,
+            &samples,
+            stats::standing(&open?, &me),
+            warnings,
+        ))?;
+        if let Some(path) = append {
+            use std::io::Write;
+            if let Some(dir) = std::path::Path::new(&path).parent() {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| format!("cannot open {path}: {e}"))?;
+            writeln!(file, "{out}").map_err(|e| format!("cannot write {path}: {e}"))?;
+        }
+        println!("{out}");
         return Ok(());
     }
 
