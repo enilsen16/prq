@@ -102,6 +102,12 @@ pub fn evaluate(
     };
     let (mut input_tokens, mut output_tokens) = (0, 0);
     let ready = not_ready.as_ref().is_none_or(|c| c.is_empty());
+    // GitHub refuses diffs past its own size limit, which is the same fact as one past ours.
+    if let Some(Err(e)) = &raw {
+        if e.contains("too_large") || e.contains("exceeded the maximum") {
+            diff_state = DiffState::TooLarge;
+        }
+    }
     if let (true, Some(Ok(text))) = (ready, &raw) {
         let files = diff::parse(text);
         topics = rules.hits(&files).into_iter().map(|t| t.name).collect();
@@ -368,6 +374,14 @@ new file mode 100644
         );
         assert_eq!(line.reasons, vec!["diff-unreadable"]);
         assert_eq!(line.judge_error.as_deref(), Some("diff: too big"));
+        let refused = "HTTP 406: the diff exceeded the maximum number of lines".to_string();
+        let line = run(
+            Some(vec![]),
+            Some(Err(refused)),
+            &rules(true),
+            &answer(false),
+        );
+        assert_eq!(line.reasons, vec!["diff-too-large"]);
     }
 
     #[test]
