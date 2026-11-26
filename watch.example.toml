@@ -46,3 +46,24 @@ paths = ['(^|/)(CLAUDE|AGENTS)\.md$', '(^|/)\.claude/', '(^|/)\.cursor/']
 # name = "orm-to-raw-sql"
 # removed = ['"gorm\.io/']
 # added = ['"database/sql"']
+
+# An optional judge: one model call that answers yes-or-no questions about the
+# diff. Without a [judge] section the judge is off, and `prq run` and
+# `prq shadow` mark every change as needs-human. Any question answered true,
+# or an answer that does not parse, also means needs-human.
+#
+# [judge]
+# provider = "bedrock"                 # Amazon Bedrock Converse, key in AWS_BEARER_TOKEN_BEDROCK
+# model = "your-model-id"
+# region = "us-east-1"
+# max_diff_bytes = 150000              # larger diffs are not sent and need a person
+# max_tokens = 2500
+# context = "It comes from a web shop that sells and ships goods."
+#
+# [[question]]
+# key = "pricing"
+# ask = "true only if the change alters logic that decides what a customer pays. Tests, logs and renames do not count."
+#
+# [[question]]
+# key = "direction"
+# ask = "true if it introduces an approach the team would have to keep using, such as a new dependency or a new kind of background job."

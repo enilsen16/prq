@@ -33,6 +33,9 @@ pub struct Pr {
     /// Standing change requests. A later comment review does not clear one.
     pub changes_requested: Vec<Review>,
     pub created: String,
+    /// GitHub's file count, kept out of the output because only the shadow checks use it.
+    #[serde(skip)]
+    pub changed_files: Option<u64>,
 }
 
 impl Pr {
@@ -189,6 +192,32 @@ fn blocker(p: &Pr) -> Option<(&'static str, String)> {
     }
 }
 
+/// Every reason the PR cannot be approved yet. Unlike `blocker` it lists them all
+/// and treats anything short of green CI or a known merge state as not ready.
+pub fn not_ready(p: &Pr) -> Vec<&'static str> {
+    let mut codes = Vec::new();
+    if p.draft {
+        codes.push("draft");
+    }
+    match p.mergeable.as_str() {
+        "MERGEABLE" => {}
+        "CONFLICTING" => codes.push("conflicts"),
+        _ => codes.push("mergeable-unknown"),
+    }
+    match p.ci.as_str() {
+        "SUCCESS" => {}
+        "FAILURE" | "ERROR" => codes.push("ci-red"),
+        _ => codes.push("ci-pending"),
+    }
+    if changes_requested_at_head(p) {
+        codes.push("changes-requested");
+    }
+    if p.open_threads > 0 {
+        codes.push("open-threads");
+    }
+    codes
+}
+
 /// Decides whose turn a PR is from GitHub state alone, as seen by `me`.
 pub fn classify(pr: Pr, me: &str) -> Item {
     let mut last_reviewed_sha = None;
@@ -323,6 +352,38 @@ mod tests {
             decision: "REVIEW_REQUIRED".into(),
             ..Pr::default()
         }
+    }
+
+    #[test]
+    fn not_ready_lists_every_blocker_and_treats_unknown_as_not_ready() {
+        let mut p = pr("peer");
+        p.mergeable = "MERGEABLE".into();
+        assert!(not_ready(&p).is_empty());
+        p.mergeable = "UNKNOWN".into();
+        p.ci = String::new();
+        assert_eq!(not_ready(&p), vec!["mergeable-unknown", "ci-pending"]);
+        p.draft = true;
+        p.mergeable = "CONFLICTING".into();
+        p.ci = "FAILURE".into();
+        p.open_threads = 2;
+        p.changes_requested = vec![Review {
+            author: "r".into(),
+            state: "CHANGES_REQUESTED".into(),
+            commit: HEAD.into(),
+            bot: false,
+        }];
+        assert_eq!(
+            not_ready(&p),
+            vec![
+                "draft",
+                "conflicts",
+                "ci-red",
+                "changes-requested",
+                "open-threads"
+            ]
+        );
+        p.changes_requested[0].commit = "older".into();
+        assert!(!not_ready(&p).contains(&"changes-requested"));
     }
 
     fn rev(author: &str, commit: &str) -> Vec<Review> {

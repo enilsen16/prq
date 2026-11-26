@@ -2,6 +2,9 @@
 mod classify;
 mod describe;
 mod diff;
+mod judge;
+mod shadow;
+mod verdict;
 mod watch;
 
 use classify::{classify, Item, Pr, Review, Turn};
@@ -10,7 +13,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FIELDS: &str =
-    "number title url isDraft additions deletions createdAt headRefOid reviewDecision mergeable mergeStateStatus \
+    "number title url isDraft additions deletions changedFiles createdAt headRefOid reviewDecision mergeable mergeStateStatus \
 author{login} repository{name} \
 commits(last:1){nodes{commit{statusCheckRollup{state}}}} \
 latestReviews(first:30){nodes{state author{login __typename} commit{oid}}} \
@@ -126,6 +129,7 @@ struct Node {
     is_draft: bool,
     additions: u64,
     deletions: u64,
+    changed_files: Option<u64>,
     created_at: String,
     head_ref_oid: String,
     review_decision: Option<String>,
@@ -203,6 +207,7 @@ impl Node {
                 })
                 .collect(),
             created: self.created_at,
+            changed_files: self.changed_files,
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Watch rules: which changed files and lines make a pull request worth a look.
 
 use crate::diff::FileDiff;
+use crate::judge::{Judge, JudgeConfig, Question};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,8 @@ struct Config {
     generated_paths: Vec<String>,
     doc_paths: Vec<String>,
     topic: Vec<TopicConfig>,
+    judge: Option<JudgeConfig>,
+    question: Vec<Question>,
 }
 
 impl Default for Config {
@@ -42,6 +45,8 @@ impl Default for Config {
             ]),
             doc_paths: list(&[r"\.(mdx?|rst|adoc)$", r"(^|/)docs?/"]),
             topic: Vec::new(),
+            judge: None,
+            question: Vec::new(),
         }
     }
 }
@@ -74,6 +79,10 @@ pub struct Rules {
     generated: Vec<Regex>,
     docs: Vec<Regex>,
     topics: Vec<Topic>,
+    /// Off when the file has no `[judge]` section.
+    pub judge: Option<Judge>,
+    /// Names the exact rule text a verdict was made under.
+    pub hash: String,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -90,6 +99,16 @@ pub struct TopicHit {
     /// How many files matched. `evidence` may list fewer.
     pub files: usize,
     pub evidence: Vec<Evidence>,
+}
+
+/// FNV-1a is enough to tell rule files apart and needs no extra crate.
+fn fnv1a(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
 }
 
 fn compile(patterns: &[String], what: &str) -> Result<Vec<Regex>, String> {
@@ -131,7 +150,14 @@ impl Rules {
                 ignore_tests: t.ignore_tests,
             });
         }
+        let judge = match (config.judge, config.question) {
+            (Some(j), q) => Some(Judge::new(j, q)?),
+            (None, q) if q.is_empty() => None,
+            (None, _) => return Err("[[question]] entries need a [judge] section".into()),
+        };
         Ok(Rules {
+            judge,
+            hash: fnv1a(text),
             area_depth: config.area_depth.max(1),
             tests: compile(&config.test_paths, "test_paths")?,
             generated: compile(&config.generated_paths, "generated_paths")?,
@@ -333,6 +359,32 @@ mod tests {
             Rules::from_toml("[[topic]]\nname = \"x\"\npaths = ['a']\npath = ['a']\n").is_err()
         );
         assert!(Rules::from_toml("[[topic]]\nname = \"x\"\npaths = ['(']\n").is_err());
+    }
+
+    #[test]
+    fn the_judge_is_off_without_a_judge_section() {
+        let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
+        assert!(rules.judge.is_none());
+        assert!(Rules::from_toml("[[question]]\nkey = \"x\"\nask = \"y\"\n").is_err());
+    }
+
+    #[test]
+    fn a_judge_section_loads_its_questions_and_the_hash_follows_the_text() {
+        let text = "[judge]\nprovider = \"bedrock\"\nmodel = \"m\"\nregion = \"r-1\"\n\
+                    [[question]]\nkey = \"risky\"\nask = \"true if risky\"\n";
+        let rules = Rules::from_toml(text).unwrap();
+        let judge = rules.judge.as_ref().unwrap();
+        assert_eq!(judge.keys(), vec!["risky"]);
+        assert_eq!(judge.config.max_diff_bytes, 150_000);
+        assert_eq!(rules.hash.len(), 16);
+        assert_ne!(rules.hash, Rules::from_toml(DEFAULT_CONFIG).unwrap().hash);
+        assert!(
+            Rules::from_toml(&format!("{text}\n# comment\n"))
+                .unwrap()
+                .hash
+                != rules.hash
+        );
+        assert!(Rules::from_toml(&text.replace("region", "zone")).is_err());
     }
 
     #[test]
