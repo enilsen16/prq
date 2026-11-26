@@ -30,12 +30,12 @@ pub struct Unit {
     pub waiting_hours: Option<u64>,
 }
 
-/// The members of each stack from the bottom up, depth first. A PR with two PRs on it
-/// lists the lower-numbered branch first. A loop of PRs that name each other is cut at its lowest number.
+/// The members of each stack from the bottom up, depth first. When two PRs sit on one PR, the
+/// newer one comes first, as GitHub's search lists them. A loop of PRs that name each other is cut at its newest PR.
 fn chains(items: &[Item]) -> Vec<Vec<usize>> {
     let parent = parents(items);
     let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&i| items[i].pr.number);
+    order.sort_by_key(|&i| std::cmp::Reverse(items[i].pr.number));
     let mut seen = vec![false; items.len()];
     let mut out = Vec::new();
     // Roots first, then whatever is left, which can only be a loop.
@@ -55,7 +55,7 @@ fn chains(items: &[Item]) -> Vec<Vec<usize>> {
                 continue;
             }
             chain.push(i);
-            // Pushed in reverse so the lowest number is taken first.
+            // Pushed in reverse so the first of the order is taken first.
             stack.extend(
                 order
                     .iter()
@@ -191,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn two_prs_on_one_base_follow_it_in_number_order_and_a_loop_does_not_hang() {
+    fn two_prs_on_one_base_follow_it_newest_first_and_a_loop_does_not_hang() {
         let us = units(
             vec![
                 mine(1, "a", "main"),
@@ -201,7 +201,7 @@ mod tests {
             ],
             &Settings::default(),
         );
-        assert_eq!(numbers(&us[0]), [1, 2, 3, 4]);
+        assert_eq!(numbers(&us[0]), [1, 4, 2, 3]);
         let us = units(
             vec![mine(5, "x", "y"), mine(6, "y", "x")],
             &Settings::default(),

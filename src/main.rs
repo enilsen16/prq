@@ -153,8 +153,9 @@ output
   item.stackBelow  the number of your open PR this one is stacked on (its base is that PR's branch)
   item.stackBottom the lowest PR of the stack, on every PR in a stack of two or more
   item.waitingHours, item.nudgeTo, item.nudgeDue   on your own PRs. nudgeDue: waiting on a
-                   human, checks green, someone has something new to read, and the last
-                   nudge in the notes is a day old or a person reviewed after it
+                   human, checks green, someone has something new to read or only an
+                   approval is missing (waitsOnApproval), and the last nudge in the notes is
+                   a day old or a person reviewed after it and the PR got work of its own
   item.freshReviewers   reviewers whose latest review covers the head: the PR has no commit of
                    its own after it. A merge from the base or from a lower PR of a stack is
                    not work, so nudgeTo and nudgeDue ignore it too
@@ -168,7 +169,7 @@ output
                    item.large and item.requested are set only when true
   list --units  {\"viewer\": login, \"units\": [unit]}, ordered by turn, then size. A unit is one of
                    your PRs or a stack of them, bottom first (a PR whose base is another of
-                   your open PRs' branches sits on it)
+                   your open PRs' branches sits on it). Two PRs on one PR are listed newest first
   unit.members     the items, bottom first    unit.bottom   the number of the lowest one
   unit.blocker     the lowest member that is not ready to merge, or null
   unit.turn        the turn of the blocker, or merge when every member is ready

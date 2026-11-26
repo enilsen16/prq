@@ -74,7 +74,7 @@ On `re-review`, `lastReviewedSha` and `compare` point at the diff since your las
 
 ### Units
 
-`prq list --units` prints your own pull requests as units. A unit is one pull request, or a stack: a pull request whose base is the branch of another of your open pull requests sits on that one. Members are listed bottom first.
+`prq list --units` prints your own pull requests as units. A unit is one pull request, or a stack: a pull request whose base is the branch of another of your open pull requests sits on that one. Members are listed bottom first. When two pull requests sit on one, the newer one comes first.
 
 ```sh
 prq list --units --gated-teams core,infra

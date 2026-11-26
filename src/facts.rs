@@ -184,6 +184,8 @@ pub struct NudgeFacts<'a> {
     pub min_hours: u64,
     pub nudge_to: usize,
     pub requested_teams: usize,
+    /// Every reviewer has seen the head and none asks for changes, but GitHub has no approval yet.
+    pub waits_on_approval: bool,
     pub last_nudge: Option<&'a str>,
     /// The PR has work of its own since the head the last nudge named. True when that head is unknown.
     pub moved_since_nudge: bool,
@@ -199,7 +201,7 @@ pub fn nudge_due(f: &NudgeFacts) -> bool {
     let waits = matches!(f.turn, Turn::WaitReview | Turn::WaitApproval);
     let first_review = f.turn == Turn::WaitReview && f.reason_code == "no-review";
     let something_new =
-        first_review || f.nudge_to > 0 || f.requested_teams > 0 || f.turn == Turn::WaitApproval;
+        first_review || f.nudge_to > 0 || f.requested_teams > 0 || f.waits_on_approval;
     let quiet = match f.last_nudge.and_then(time::epoch) {
         None => true,
         Some(t) => {
@@ -319,6 +321,11 @@ fn nudge_facts(item: &mut Item, settings: &Settings, me: &str, now: i64) {
     let hours = since.map_or(0, |t| ((now - t).max(0) / 3600) as u64);
     let on_reviewers = matches!(item.turn, Turn::WaitReview | Turn::WaitApproval);
     item.waiting_hours = on_reviewers.then_some(hours);
+    let latest: Vec<(&str, bool)> = humans
+        .iter()
+        .map(|r| (r.state.as_str(), fresh.contains(r.author.as_str())))
+        .collect();
+    let approval_only = waits_on_approval(&pr.decision, &latest);
     item.nudge_due = Some(nudge_due(&NudgeFacts {
         turn: item.turn,
         reason_code: item.reason_code,
@@ -327,6 +334,7 @@ fn nudge_facts(item: &mut Item, settings: &Settings, me: &str, now: i64) {
         min_hours: settings.nudge_hours,
         nudge_to: to.len(),
         requested_teams: pr.requested_teams.len(),
+        waits_on_approval: approval_only,
         last_nudge: pr.notes.last_nudge.as_deref(),
         moved_since_nudge: pr
             .notes
@@ -339,11 +347,7 @@ fn nudge_facts(item: &mut Item, settings: &Settings, me: &str, now: i64) {
             .max(),
         now,
     }));
-    let latest: Vec<(&str, bool)> = humans
-        .iter()
-        .map(|r| (r.state.as_str(), fresh.contains(r.author.as_str())))
-        .collect();
-    item.waits_on_approval = Some(waits_on_approval(&pr.decision, &latest));
+    item.waits_on_approval = Some(approval_only);
     item.fresh_reviewers = humans
         .iter()
         .filter(|r| fresh.contains(r.author.as_str()))
@@ -705,6 +709,7 @@ mod tests {
             min_hours: 0,
             nudge_to: 0,
             requested_teams: 0,
+            waits_on_approval: false,
             last_nudge: None,
             moved_since_nudge: true,
             last_human_review: None,
@@ -754,9 +759,22 @@ mod tests {
         let f = NudgeFacts {
             turn: Turn::WaitApproval,
             reason_code: "reviewed-at-head",
+            waits_on_approval: true,
             ..due()
         };
         assert!(nudge_due(&f));
+        // A stale change request leaves the turn on the reviewers, and the wait is still only for an approval.
+        let stale = NudgeFacts {
+            turn: Turn::WaitReview,
+            reason_code: "changes-request-stale",
+            waits_on_approval: true,
+            ..due()
+        };
+        assert!(nudge_due(&stale));
+        assert!(!nudge_due(&NudgeFacts {
+            waits_on_approval: false,
+            ..stale
+        }));
     }
 
     #[test]
