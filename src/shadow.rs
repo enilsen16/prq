@@ -3,8 +3,8 @@
 
 use crate::classify::Pr;
 use crate::diff;
-use crate::judge::{Answers, Asked};
-use crate::verdict::{decide, DiffState, Facts, JudgeState, Verdict};
+use crate::judge::{Answers, Asked, Judge};
+use crate::verdict::{decide, rule_reasons, DiffState, Facts, JudgeState, Verdict};
 use crate::watch::Rules;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -88,70 +88,71 @@ pub fn full_repo(pr: &Pr) -> String {
 /// from `ask` means the key was refused and is passed up to stop the run.
 pub fn evaluate(
     pr: &Pr,
-    not_ready: Option<Vec<&'static str>>,
+    not_ready: &[&'static str],
     raw: Option<Result<String, String>>,
     rules: &Rules,
-    ask: &dyn Fn(&str) -> Result<Asked, String>,
+    ask: &dyn Fn(&Judge, &str) -> Result<Asked, String>,
     source: &'static str,
 ) -> Result<LogLine, String> {
-    let mut topics = Vec::new();
-    let mut diff_state = DiffState::Unreadable;
-    let mut judge = match &rules.judge {
-        None => JudgeState::Off,
-        Some(_) => JudgeState::Skipped,
+    let ready = not_ready.is_empty();
+    let text = match &raw {
+        Some(Ok(text)) if ready => Some(text.as_str()),
+        _ => None,
     };
-    let (mut input_tokens, mut output_tokens) = (0, 0);
-    let ready = not_ready.as_ref().is_none_or(|c| c.is_empty());
-    // GitHub refuses diffs past its own size limit, which is the same fact as one past ours.
-    if let Some(Err(e)) = &raw {
-        if e.contains("too_large") || e.contains("exceeded the maximum") {
-            diff_state = DiffState::TooLarge;
+    let (topics, diff_state) = match (text, &raw) {
+        (Some(text), _) => {
+            let files = diff::parse(text);
+            let topics = rules.hits(&files).into_iter().map(|t| t.name).collect();
+            let state = if rules.judge.as_ref().is_some_and(|j| !j.fits(text)) {
+                DiffState::TooLarge
+            } else {
+                DiffState::Read {
+                    files: files.len(),
+                    expected: pr.changed_files,
+                }
+            };
+            (topics, state)
         }
-    }
-    if let (true, Some(Ok(text))) = (ready, &raw) {
-        let files = diff::parse(text);
-        topics = rules.hits(&files).into_iter().map(|t| t.name).collect();
-        diff_state = DiffState::Read {
-            files: files.len(),
-            expected: pr.changed_files,
-        };
-        if let Some(j) = &rules.judge {
-            if text.len() > j.config.max_diff_bytes {
-                diff_state = DiffState::TooLarge;
-            }
-            let before = decide(&Facts {
-                not_ready: None,
-                topics: &topics,
-                diff: &diff_state,
-                judge: &JudgeState::Skipped,
-            });
-            if before.1 == ["judge-skipped"] {
-                let asked = ask(text)?;
-                input_tokens = asked.input_tokens;
-                output_tokens = asked.output_tokens;
-                judge = match asked.result {
-                    Ok(a) => JudgeState::Answered(a),
-                    Err(e) => JudgeState::Failed(e),
-                };
-            }
+        // GitHub refuses diffs past its own size limit, which is the same fact as one past ours.
+        (None, Some(Err(e))) if e.contains("too_large") || e.contains("exceeded the maximum") => {
+            (Vec::new(), DiffState::TooLarge)
         }
-    }
+        _ => (Vec::new(), DiffState::Unreadable),
+    };
+    let asked = match (&rules.judge, text) {
+        (Some(j), Some(text)) if rule_reasons(&topics, &diff_state).is_empty() => {
+            Some(ask(j, text)?)
+        }
+        _ => None,
+    };
+    let (input_tokens, output_tokens) = asked
+        .as_ref()
+        .map_or((0, 0), |a| (a.input_tokens, a.output_tokens));
+    let model = rules
+        .judge
+        .as_ref()
+        .filter(|_| asked.is_some())
+        .map(|j| j.config.model.clone());
+    let judge = match (&rules.judge, asked.map(|a| a.result)) {
+        (None, _) => JudgeState::Off,
+        (Some(_), None) => JudgeState::Skipped,
+        (Some(_), Some(Ok(a))) => JudgeState::Answered(a),
+        (Some(_), Some(Err(e))) => JudgeState::Failed(e),
+    };
     let (verdict, reasons) = decide(&Facts {
         not_ready,
         topics: &topics,
         diff: &diff_state,
         judge: &judge,
     });
-    let asked = matches!(judge, JudgeState::Answered(_) | JudgeState::Failed(_));
     let (answers, judge_error) = match judge {
         JudgeState::Answered(a) => (Some(a), None),
         JudgeState::Failed(e) => (None, Some(e)),
-        _ => (None, None),
+        JudgeState::Off | JudgeState::Skipped => match &raw {
+            Some(Err(e)) if ready => (None, Some(format!("diff: {e}"))),
+            _ => (None, None),
+        },
     };
-    let judge_error = judge_error.or_else(|| match &raw {
-        Some(Err(e)) if ready => Some(format!("diff: {e}")),
-        _ => None,
-    });
     Ok(LogLine {
         time: now_utc(),
         source,
@@ -166,11 +167,7 @@ pub fn evaluate(
         topics,
         judge: answers,
         judge_error,
-        model: rules
-            .judge
-            .as_ref()
-            .filter(|_| asked)
-            .map(|j| j.config.model.clone()),
+        model,
         input_tokens,
         output_tokens,
         rules: rules.hash.clone(),
@@ -291,8 +288,8 @@ new file mode 100644
         }
     }
 
-    fn answer(pricing: bool) -> impl Fn(&str) -> Result<Asked, String> {
-        move |_| {
+    fn answer(pricing: bool) -> impl Fn(&Judge, &str) -> Result<Asked, String> {
+        move |_, _| {
             Ok(Asked {
                 result: Ok(Answers {
                     flags: vec![("pricing".into(), pricing)],
@@ -306,31 +303,21 @@ new file mode 100644
     }
 
     fn run(
-        not_ready: Option<Vec<&'static str>>,
+        not_ready: &[&'static str],
         raw: Option<Result<String, String>>,
         rules: &Rules,
-        ask: &dyn Fn(&str) -> Result<Asked, String>,
+        ask: &dyn Fn(&Judge, &str) -> Result<Asked, String>,
     ) -> LogLine {
         evaluate(&pr(), not_ready, raw, rules, ask, "run").unwrap()
     }
 
     #[test]
     fn a_clean_diff_the_judge_clears_would_be_approved() {
-        let line = run(
-            Some(vec![]),
-            Some(Ok(DIFF.into())),
-            &rules(true),
-            &answer(false),
-        );
+        let line = run(&[], Some(Ok(DIFF.into())), &rules(true), &answer(false));
         assert_eq!(line.verdict, Verdict::WouldApprove);
         assert_eq!(line.model.as_deref(), Some("vendor.small"));
         assert_eq!((line.input_tokens, line.output_tokens), (100, 20));
-        let line = run(
-            Some(vec![]),
-            Some(Ok(DIFF.into())),
-            &rules(true),
-            &answer(true),
-        );
+        let line = run(&[], Some(Ok(DIFF.into())), &rules(true), &answer(true));
         assert_eq!(line.verdict, Verdict::NeedsHuman);
         assert_eq!(line.reasons, vec!["judge:pricing"]);
     }
@@ -338,20 +325,20 @@ new file mode 100644
     #[test]
     fn the_judge_is_not_asked_when_a_rule_or_readiness_already_decides() {
         let calls = Cell::new(0);
-        let ask = |d: &str| {
+        let ask = |j: &Judge, d: &str| {
             calls.set(calls.get() + 1);
-            answer(false)(d)
+            answer(false)(j, d)
         };
         let r = rules(true);
-        let line = run(Some(vec![]), Some(Ok(SCHEMA_DIFF.into())), &r, &ask);
+        let line = run(&[], Some(Ok(SCHEMA_DIFF.into())), &r, &ask);
         assert_eq!(
             (line.verdict, line.topics.clone()),
             (Verdict::NeedsHuman, vec!["schema".to_string()])
         );
-        let line = run(Some(vec!["ci-pending"]), None, &r, &ask);
+        let line = run(&["ci-pending"], None, &r, &ask);
         assert_eq!(line.verdict, Verdict::NotReady);
         let big = format!("{DIFF}{}", "+x\n".repeat(400));
-        let line = run(Some(vec![]), Some(Ok(big)), &r, &ask);
+        let line = run(&[], Some(Ok(big)), &r, &ask);
         assert_eq!(line.reasons, vec!["diff-too-large"]);
         assert_eq!(calls.get(), 0);
         assert!(line.model.is_none());
@@ -359,15 +346,10 @@ new file mode 100644
 
     #[test]
     fn a_missing_judge_or_diff_needs_a_human() {
-        let line = run(
-            Some(vec![]),
-            Some(Ok(DIFF.into())),
-            &rules(false),
-            &answer(false),
-        );
+        let line = run(&[], Some(Ok(DIFF.into())), &rules(false), &answer(false));
         assert_eq!(line.reasons, vec!["judge-off"]);
         let line = run(
-            Some(vec![]),
+            &[],
             Some(Err("too big".into())),
             &rules(true),
             &answer(false),
@@ -375,21 +357,16 @@ new file mode 100644
         assert_eq!(line.reasons, vec!["diff-unreadable"]);
         assert_eq!(line.judge_error.as_deref(), Some("diff: too big"));
         let refused = "HTTP 406: the diff exceeded the maximum number of lines".to_string();
-        let line = run(
-            Some(vec![]),
-            Some(Err(refused)),
-            &rules(true),
-            &answer(false),
-        );
+        let line = run(&[], Some(Err(refused)), &rules(true), &answer(false));
         assert_eq!(line.reasons, vec!["diff-too-large"]);
     }
 
     #[test]
     fn a_refused_key_stops_the_run() {
-        let refuse = |_: &str| -> Result<Asked, String> { Err("refused".into()) };
+        let refuse = |_: &Judge, _: &str| -> Result<Asked, String> { Err("refused".into()) };
         let r = evaluate(
             &pr(),
-            Some(vec![]),
+            &[],
             Some(Ok(DIFF.into())),
             &rules(true),
             &refuse,
@@ -400,12 +377,7 @@ new file mode 100644
 
     #[test]
     fn the_log_line_keeps_its_field_names() {
-        let line = run(
-            Some(vec![]),
-            Some(Ok(DIFF.into())),
-            &rules(true),
-            &answer(false),
-        );
+        let line = run(&[], Some(Ok(DIFF.into())), &rules(true), &answer(false));
         let v = serde_json::to_value(&line).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
@@ -439,12 +411,7 @@ new file mode 100644
 
     #[test]
     fn already_judged_at_this_head_is_skipped() {
-        let line = run(
-            Some(vec![]),
-            Some(Ok(DIFF.into())),
-            &rules(true),
-            &answer(false),
-        );
+        let line = run(&[], Some(Ok(DIFF.into())), &rules(true), &answer(false));
         let log = format!("{}\nnot json\n", serde_json::to_string(&line).unwrap());
         let s = seen(&read_log(&log));
         let mut p = pr();
@@ -455,7 +422,7 @@ new file mode 100644
 
     #[test]
     fn a_not_ready_head_is_checked_again_once_its_blockers_change() {
-        let line = run(Some(vec!["ci-pending"]), None, &rules(true), &answer(false));
+        let line = run(&["ci-pending"], None, &rules(true), &answer(false));
         let s = seen(&read_log(&serde_json::to_string(&line).unwrap()));
         let p = pr();
         assert!(already_judged(&s, &p, &["ci-pending"]));
@@ -467,7 +434,7 @@ new file mode 100644
     fn the_summary_keeps_its_field_names() {
         let mut s = Summary::default();
         s.add(&run(
-            Some(vec![]),
+            &[],
             Some(Ok(DIFF.into())),
             &rules(true),
             &answer(true),

@@ -699,8 +699,12 @@ fn shadow_batch(
     };
     let mut todo = Vec::new();
     for pr in prs {
-        let not_ready = check_ready.then(|| classify::not_ready(&pr));
-        if shadow::already_judged(&seen, &pr, not_ready.as_deref().unwrap_or(&[])) {
+        let not_ready = if check_ready {
+            classify::not_ready(&pr)
+        } else {
+            Vec::new()
+        };
+        if shadow::already_judged(&seen, &pr, &not_ready) {
             summary.skipped += 1;
         } else {
             todo.push((pr, not_ready));
@@ -715,10 +719,7 @@ fn shadow_batch(
         .append(true)
         .open(log)
         .map_err(|e| format!("cannot open {log}: {e}"))?;
-    let ask = |d: &str| match &rules.judge {
-        Some(j) => j.ask(d, &token),
-        None => Err("the judge is off".to_string()),
-    };
+    let ask = |j: &judge::Judge, d: &str| j.ask(d, &token);
     for chunk in todo.chunks(4) {
         let results: Vec<Result<shadow::LogLine, String>> = std::thread::scope(|scope| {
             let handles: Vec<_> = chunk
@@ -726,11 +727,11 @@ fn shadow_batch(
                 .map(|(pr, not_ready)| {
                     let ask = &ask;
                     scope.spawn(move || {
-                        let ready = not_ready.as_ref().is_none_or(|c| c.is_empty());
+                        let ready = not_ready.is_empty();
                         let full = shadow::full_repo(pr);
                         let (owner, name) = full.split_once('/').unwrap_or(("", &pr.repo));
                         let raw = ready.then(|| pr_diff_text(owner, name, pr.number));
-                        shadow::evaluate(pr, not_ready.clone(), raw, rules, ask, source)
+                        shadow::evaluate(pr, not_ready, raw, rules, ask, source)
                     })
                 })
                 .collect();
@@ -783,7 +784,7 @@ fn judge_file(rules: &watch::Rules, path: &str) -> Result<JudgeOut, String> {
         input_tokens: 0,
         output_tokens: 0,
     };
-    if text.len() > j.config.max_diff_bytes {
+    if !j.fits(&text) {
         out.error = Some("diff too large".into());
         return Ok(out);
     }

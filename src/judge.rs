@@ -175,6 +175,11 @@ impl Judge {
         )
     }
 
+    /// A diff past the size limit is not sent, so a cut-down read never vouches for it.
+    pub fn fits(&self, diff: &str) -> bool {
+        diff.len() <= self.config.max_diff_bytes
+    }
+
     pub fn keys(&self) -> Vec<&str> {
         self.questions.iter().map(|q| q.key.as_str()).collect()
     }
