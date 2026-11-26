@@ -80,6 +80,12 @@ flags
                        history: [{posted: bool}]
   --author-state DIR   the same for PRs you wrote (env PRQ_AUTHOR_STATE): lastNudge and
                        lastNudgeSha
+  --round-cap N        item.queue becomes capped for a PR the viewer has reviewed N times
+                       whose head moved. 0 turns the cap off (env PRQ_ROUND_CAP)
+  --named a,b          PRs to treat as asked for: a URL, owner/repo#123 or repo#123.
+                       A named PR is never capped, and shows item.requested
+  --large N            item.large marks a first review of more than N changed lines, default 1500
+  --claim-hours N      a claim in the notes older than this is abandoned, default 3
   --turn a,b           keep only these turns
   --waiting-on WHO     keep only viewer, reviewer or author
   --table              print a table for a person instead of JSON
@@ -419,9 +425,9 @@ fn noted(mut pr: Pr, dirs: &notes::Dirs, warnings: &mut Vec<String>) -> Pr {
 }
 
 /// Adds the facts that need the clock and the settings to a freshly classified item.
-fn finish(item: Item, settings: &facts::Settings) -> Item {
+fn finish(item: Item, settings: &facts::Settings, me: &str) -> Item {
     let mut items = [item];
-    facts::apply(&mut items, settings, time::now_secs());
+    facts::apply(&mut items, settings, me, time::now_secs());
     let [item] = items;
     item
 }
@@ -456,6 +462,7 @@ fn run() -> Result<(), String> {
         (false, None::<String>, None::<usize>, None::<String>);
     let mut sub = None::<String>;
     let mut settings = facts::Settings::default();
+    let mut named = Vec::<String>::new();
     let mut dirs = notes::Dirs {
         review: std::env::var("PRQ_REVIEW_STATE")
             .ok()
@@ -464,6 +471,9 @@ fn run() -> Result<(), String> {
             .ok()
             .filter(|v| !v.is_empty()),
     };
+    if let Ok(v) = std::env::var("PRQ_ROUND_CAP") {
+        settings.round_cap = facts::Settings::number("PRQ_ROUND_CAP", &v)? as u64;
+    }
     if let Ok(v) = std::env::var("PRQ_SETTLE_MINUTES") {
         settings.settle_minutes = facts::Settings::number("PRQ_SETTLE_MINUTES", &v)?;
     }
@@ -503,6 +513,22 @@ fn run() -> Result<(), String> {
             "--author-state" => {
                 dirs.author = Some(args.next().ok_or("--author-state needs a directory")?)
             }
+            "--round-cap" => {
+                let v = args.next().ok_or("--round-cap needs a number")?;
+                settings.round_cap = facts::Settings::number("--round-cap", &v)? as u64;
+            }
+            "--large" => {
+                let v = args.next().ok_or("--large needs a number")?;
+                settings.large = facts::Settings::number("--large", &v)? as u64;
+            }
+            "--claim-hours" => {
+                let v = args.next().ok_or("--claim-hours needs a number")?;
+                settings.claim_hours = facts::Settings::number("--claim-hours", &v)?;
+            }
+            "--named" => {
+                let v = args.next().ok_or("--named needs PR references")?;
+                named = v.split(',').map(|r| r.trim().to_string()).collect();
+            }
             "--table" => table = true,
             "--yes" => yes = true,
             "--all" => all = true,
@@ -534,6 +560,10 @@ fn run() -> Result<(), String> {
             }
             other => return Err(format!("unknown argument {other} (see prq --help)")),
         }
+    }
+    for r in named.iter().filter(|r| !r.is_empty()) {
+        let (o, name, n) = parse_ref(r, &org)?;
+        settings.named.insert(format!("{o}/{name}#{n}"));
     }
     if ![
         "list", "next", "pr", "approve", "describe", "watch", "run", "shadow", "judge",
@@ -609,12 +639,12 @@ fn run() -> Result<(), String> {
             let target = bitbucket::parse_ref(&r)?;
             let (me, _) = bitbucket::viewer()?;
             let item = classify(bitbucket::fetch_one(&target)?, &me);
-            return show(&finish(item, &settings), table);
+            return show(&finish(item, &settings, &me), table);
         }
         let me = github_viewer()?;
         let (owner, repo, number) = parse_ref(&r, &org)?;
         let pr = noted(fetch_one(&owner, &repo, number)?, &dirs, &mut Vec::new());
-        let item = finish(classify(pr, &me), &settings);
+        let item = finish(classify(pr, &me), &settings, &me);
         if cmd == "approve" {
             return approve(&owner, &repo, &item, yes);
         }
@@ -801,7 +831,7 @@ fn run() -> Result<(), String> {
         bb_name.as_str()
     };
     print_warnings(&warnings);
-    facts::apply(&mut items, &settings, time::now_secs());
+    facts::apply(&mut items, &settings, &me, time::now_secs());
     items.retain(|i| {
         (turns.is_empty() || turns.iter().any(|t| t == i.turn.name()))
             && waiting_on.as_deref().is_none_or(|w| w == i.waiting_on)

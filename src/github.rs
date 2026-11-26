@@ -19,7 +19,7 @@ const MERGE_STATE_FIELD: &str = "mergeStateStatus";
 
 const FIELDS: &str =
     "number title url isDraft additions deletions changedFiles createdAt headRefOid reviewDecision mergeable \
-author{login} repository{name} \
+baseRefName headRefName labels(first:20){nodes{name}} author{login} repository{name} \
 headRef{target{... on Commit{committedDate statusCheckRollup{state}}}} \
 latestReviews(first:30){nodes{state submittedAt author{login __typename} commit{oid}}} \
 opinions: reviews(last:40, states:[APPROVED,CHANGES_REQUESTED,DISMISSED]){nodes{state author{login __typename} commit{oid}}} \
@@ -87,6 +87,12 @@ struct Thread {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+struct Label {
+    name: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Repo {
     name: String,
 }
@@ -103,6 +109,9 @@ struct Node {
     changed_files: Option<u64>,
     created_at: String,
     head_ref_oid: String,
+    base_ref_name: String,
+    head_ref_name: String,
+    labels: Nodes<Label>,
     review_decision: Option<String>,
     mergeable: String,
     merge_state_status: String,
@@ -139,6 +148,14 @@ impl Node {
         Pr {
             forge: Forge::Github,
             head_committed_at: head.committed_date,
+            base: self.base_ref_name,
+            branch: self.head_ref_name,
+            labels: self
+                .labels
+                .nodes
+                .into_iter()
+                .map(|l| l.name.to_lowercase())
+                .collect(),
             merge_state: self.merge_state_status,
             approved_by,
             changes_requested: standing,

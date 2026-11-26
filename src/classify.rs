@@ -55,6 +55,14 @@ pub struct Pr {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub author_id: String,
     pub head: String,
+    /// The branch the PR is opened from, and the branch it merges into.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub branch: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    /// Label names, lower-cased. Only read by the queue rules, so not printed.
+    #[serde(skip)]
+    pub labels: Vec<String>,
     /// When the head commit was made. Empty when the forge does not say.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub head_committed_at: String,
@@ -87,7 +95,7 @@ impl Pr {
         self.additions + self.deletions
     }
 
-    fn authored_by(&self, me: &str) -> bool {
+    pub fn authored_by(&self, me: &str) -> bool {
         is_viewer(&self.author_id, &self.author, me)
     }
 
@@ -242,6 +250,23 @@ pub struct Item {
     /// The head's checks have finished, so nobody is still pushing or waiting on them.
     /// Set by `facts::apply`, because it needs the clock and the settings.
     pub settled: bool,
+    /// Where the PR stands in the viewer's review queue: new, updated, or why it is
+    /// skipped (wip, claimed, seen, settling, capped). Set on other people's open PRs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<crate::facts::Queue>,
+    /// Position among the PRs the viewer should review now, 1 first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<usize>,
+    /// A first review of a PR bigger than the large-size setting.
+    #[serde(skip_serializing_if = "is_false")]
+    pub large: bool,
+    /// The PR was named on the command line, which lifts the round cap.
+    #[serde(skip_serializing_if = "is_false")]
+    pub requested: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 type Verdict = (Turn, &'static str, String);
@@ -281,6 +306,11 @@ pub fn ci_finished(ci: &str) -> bool {
     matches!(ci, "SUCCESS" | "FAILURE" | "ERROR")
 }
 
+/// True when the head's checks ended in failure.
+pub fn ci_red(ci: &str) -> bool {
+    matches!(ci, "FAILURE" | "ERROR")
+}
+
 /// One reason a PR cannot be approved yet.
 struct Blocker {
     code: &'static str,
@@ -310,7 +340,7 @@ fn blockers(p: &Pr) -> Vec<Blocker> {
     }
     match p.ci.as_str() {
         "SUCCESS" => {}
-        "FAILURE" | "ERROR" => add("ci-red", "CI red", false),
+        ci if ci_red(ci) => add("ci-red", "CI red", false),
         _ => add("ci-pending", "CI not green yet", true),
     }
     if changes_requested_at_head(p) {
@@ -390,6 +420,10 @@ pub fn classify(pr: Pr, me: &str) -> Item {
         last_reviewed_sha,
         compare,
         settled: false,
+        queue: None,
+        rank: None,
+        large: false,
+        requested: false,
     }
 }
 
