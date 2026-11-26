@@ -3,12 +3,15 @@ mod classify;
 mod describe;
 mod diff;
 mod judge;
+mod report;
 mod shadow;
 mod verdict;
 mod watch;
 
 use classify::{classify, Item, Pr, Review, Turn};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,6 +38,27 @@ commands
   approve <ref>        approve one PR at its head commit, only when its turn is approve.
                        Without --yes it reports what it would do. Exit status 2 when refused.
 
+shadow approver (records what it would approve, never writes to GitHub)
+  run --once           judge each open team PR whose CI finished on a head with no log
+                       line yet, and append one line per PR to the log
+  shadow replay --since YYYY-MM-DD [--limit N]
+                       the same over merged team PRs, newest first. Readiness is not
+                       checked, only the change. Default log ~/.local/state/prq/replay.jsonl
+  shadow report        compare a log's verdicts with what people did: approvals, hours
+                       to approval, commits after the judged head, reverts and fixes
+  judge --diff-file F  ask the judge about one diff file, without GitHub
+
+  Steps per PR: readiness from GitHub, watch topics from the diff, then one model call
+  only when nothing else already needs a person. The verdict is plain code:
+    not-ready      draft, conflicts, mergeable-unknown, ci-red, ci-pending,
+                   changes-requested (at head), open-threads
+    needs-human    topic-hit, judge:<key> (a question answered true), judge-failed,
+                   judge-off, judge-skipped, diff-too-large, diff-unreadable, no-files,
+                   files-incomplete
+    would-approve  none of the above
+  The judge is set in the watch file ([judge] and [[question]], see watch.example.toml).
+  It reads its key from AWS_BEARER_TOKEN_BEDROCK.
+
 flags
   --org ORG            GitHub org to search (env PRQ_ORG)
   --team a,b           logins whose PRs the viewer reviews (env PRQ_TEAM)
@@ -43,10 +67,12 @@ flags
   --turn a,b           keep only these turns
   --waiting-on WHO     keep only viewer, reviewer or author
   --table              print a table for a person instead of JSON
-  --since YYYY-MM-DD   watch: look at PRs merged on or after this date
+  --since YYYY-MM-DD   watch, shadow replay: look at PRs merged on or after this date
   --all                watch: also list PRs that hit no topic
   --watch-file PATH    watch rules (env PRQ_WATCH_FILE, then ./watch.local.toml,
                        then ~/.config/prq/watch.toml, then built-in defaults)
+  --log PATH           shadow log (env PRQ_SHADOW_LOG, then ~/.local/state/prq/shadow.jsonl)
+  --limit N            shadow replay: at most N PRs. shadow report: check at most N (300)
 
 output
   list  {\"viewer\": login, \"items\": [item]}     next, pr  item or null
@@ -54,6 +80,19 @@ output
              split, areas, symbols, testsAdded, claim, topics, watch}
   watch     {\"checked\": n, \"items\": [{repo, number, title, author, url, additions,
              deletions, topics}]}   topics: [{name, files, evidence: [{file, line?}]}]
+  run, shadow replay
+            {checked, skipped, judged, verdicts: {verdict: n}, reasons: {code: n},
+             judgeFailures, inputTokens, outputTokens, log}
+  log line  {time, source (run|replay), repo, number, url, title, author, head, verdict,
+             reasons, topics, judge: {answers: {key: bool}, evidence, summary} | null,
+             judgeError, model, inputTokens, outputTokens, rules (hash of the rule file)}
+  shadow report
+            {log, entries, checked, unchecked, followUpScanCapped,
+             verdicts: {verdict: {count, merged, humanApproved, approvedNoFurtherCommits,
+                        approvedNoFurtherCommitsShare, withFollowUp, medianHoursToApproval}},
+             wouldApproveFollowUps: [{url, by: [url]}]}
+  judge     {model, judge: {answers, evidence, summary} | null, error, inputTokens,
+             outputTokens}
   item.turn        approve | re-review | review | fix | merge   (viewer acts)
                    wait-approval | wait-review                  (a reviewer acts)
                    wait-author | draft                          (the author acts)
@@ -340,7 +379,7 @@ fn fetch_one(owner: &str, repo: &str, number: u64) -> Result<Pr, String> {
 }
 
 /// Seconds since the epoch for a GitHub timestamp such as 2026-11-25T12:00:00Z.
-fn epoch(ts: &str) -> Option<i64> {
+pub(crate) fn epoch(ts: &str) -> Option<i64> {
     let n = |r: std::ops::Range<usize>| ts.get(r)?.parse::<i64>().ok();
     let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
     let (h, mi, s) = (n(11..13)?, n(14..16)?, n(17..19)?);
@@ -440,15 +479,13 @@ fn approve(owner: &str, repo: &str, item: &Item, yes: bool) -> Result<(), String
     Ok(())
 }
 
-fn pr_diff(owner: &str, repo: &str, number: u64) -> Result<Vec<diff::FileDiff>, String> {
+fn pr_diff_text(owner: &str, repo: &str, number: u64) -> Result<String, String> {
     let slug = format!("{owner}/{repo}");
-    Ok(diff::parse(&gh(&[
-        "pr",
-        "diff",
-        &number.to_string(),
-        "--repo",
-        &slug,
-    ])?))
+    gh(&["pr", "diff", &number.to_string(), "--repo", &slug])
+}
+
+fn pr_diff(owner: &str, repo: &str, number: u64) -> Result<Vec<diff::FileDiff>, String> {
+    Ok(diff::parse(&pr_diff_text(owner, repo, number)?))
 }
 
 /// Finds the watch rules: an explicit path, then a local file, then the user's
@@ -608,6 +645,291 @@ fn watch_prs(
     })
 }
 
+/// The live shadow log: --log, then PRQ_SHADOW_LOG, then ~/.local/state/prq/shadow.jsonl.
+fn log_path(explicit: Option<String>) -> String {
+    explicit
+        .or_else(|| {
+            std::env::var("PRQ_SHADOW_LOG")
+                .ok()
+                .filter(|p| !p.is_empty())
+        })
+        .unwrap_or_else(|| state_file("shadow.jsonl"))
+}
+
+fn state_file(name: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    format!("{home}/.local/state/prq/{name}")
+}
+
+/// Read from the environment only, so the key never sits in a file or a process list.
+fn bedrock_token(rules: &watch::Rules) -> Result<String, String> {
+    if rules.judge.is_none() {
+        return Ok(String::new());
+    }
+    std::env::var("AWS_BEARER_TOKEN_BEDROCK")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "the judge needs AWS_BEARER_TOKEN_BEDROCK in the environment".to_string())
+}
+
+fn read_optional(path: &str) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("cannot read {path}: {e}")),
+    }
+}
+
+/// Judges each pull request that has no log line for its current state, a few
+/// at a time, and appends a line per pull request as each group finishes.
+fn shadow_batch(
+    prs: Vec<Pr>,
+    rules: &watch::Rules,
+    check_ready: bool,
+    log: &str,
+    source: &'static str,
+) -> Result<shadow::Summary, String> {
+    use std::io::Write;
+    let token = bedrock_token(rules)?;
+    let seen = shadow::seen(&shadow::read_log(&read_optional(log)?));
+    let mut summary = shadow::Summary {
+        checked: prs.len(),
+        log: log.to_string(),
+        ..shadow::Summary::default()
+    };
+    let mut todo = Vec::new();
+    for pr in prs {
+        let not_ready = check_ready.then(|| classify::not_ready(&pr));
+        if shadow::already_judged(&seen, &pr, not_ready.as_deref().unwrap_or(&[])) {
+            summary.skipped += 1;
+        } else {
+            todo.push((pr, not_ready));
+        }
+    }
+    if let Some(dir) = std::path::Path::new(log).parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(|e| format!("cannot open {log}: {e}"))?;
+    let ask = |d: &str| match &rules.judge {
+        Some(j) => j.ask(d, &token),
+        None => Err("the judge is off".to_string()),
+    };
+    for chunk in todo.chunks(4) {
+        let results: Vec<Result<shadow::LogLine, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(pr, not_ready)| {
+                    let ask = &ask;
+                    scope.spawn(move || {
+                        let ready = not_ready.as_ref().is_none_or(|c| c.is_empty());
+                        let full = shadow::full_repo(pr);
+                        let (owner, name) = full.split_once('/').unwrap_or(("", &pr.repo));
+                        let raw = ready.then(|| pr_diff_text(owner, name, pr.number));
+                        shadow::evaluate(pr, not_ready.clone(), raw, rules, ask, source)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("a shadow check panicked".to_string()))
+                })
+                .collect()
+        });
+        let mut fatal = None;
+        for r in results {
+            match r {
+                Ok(line) => {
+                    writeln!(file, "{}", to_json(&line)?)
+                        .map_err(|e| format!("cannot write {log}: {e}"))?;
+                    summary.add(&line);
+                }
+                Err(e) => fatal = Some(e),
+            }
+        }
+        if let Some(e) = fatal {
+            return Err(e);
+        }
+    }
+    Ok(summary)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JudgeOut {
+    model: String,
+    judge: Option<judge::Answers>,
+    error: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+fn judge_file(rules: &watch::Rules, path: &str) -> Result<JudgeOut, String> {
+    let j = rules
+        .judge
+        .as_ref()
+        .ok_or("the watch rules have no [judge] section")?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let mut out = JudgeOut {
+        model: j.config.model.clone(),
+        judge: None,
+        error: None,
+        input_tokens: 0,
+        output_tokens: 0,
+    };
+    if text.len() > j.config.max_diff_bytes {
+        out.error = Some("diff too large".into());
+        return Ok(out);
+    }
+    let asked = j.ask(&text, &bedrock_token(rules)?)?;
+    out.input_tokens = asked.input_tokens;
+    out.output_tokens = asked.output_tokens;
+    match asked.result {
+        Ok(a) => out.judge = Some(a),
+        Err(e) => out.error = Some(e),
+    }
+    Ok(out)
+}
+
+/// GitHub names go into the query text, so anything but a plain name is refused.
+fn plain_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+const OUTCOME_FIELDS: &str = "number title url createdAt mergedAt author{login} \
+commits(last:100){nodes{commit{oid}}} \
+reviews(first:100,states:[APPROVED]){nodes{submittedAt author{login __typename}}} \
+timelineItems(itemTypes:[READY_FOR_REVIEW_EVENT],last:1){nodes{... on ReadyForReviewEvent{createdAt}}} \
+files(first:100){nodes{path}}";
+
+/// Asks for up to ten pull requests per GraphQL call. If a call fails, its
+/// pull requests are asked for one by one, so one bad entry costs only itself.
+fn fetch_outcomes(entries: &[shadow::Logged]) -> HashMap<String, report::Outcome> {
+    let mut out = HashMap::new();
+    let targets: Vec<(&shadow::Logged, String, String, u64)> = entries
+        .iter()
+        .filter_map(|e| {
+            let (o, r, n) = parse_ref(&e.url, "").ok()?;
+            (plain_name(&o) && plain_name(&r)).then_some((e, o, r, n))
+        })
+        .collect();
+    let query = |batch: &[(&shadow::Logged, String, String, u64)]| -> Result<Value, String> {
+        let parts: String = batch
+            .iter()
+            .enumerate()
+            .map(|(i, (_, o, r, n))| {
+                format!("p{i}: repository(owner:\"{o}\",name:\"{r}\"){{pullRequest(number:{n}){{{OUTCOME_FIELDS}}}}} ")
+            })
+            .collect();
+        let text = gh(&["api", "graphql", "-f", &format!("query=query{{{parts}}}")])?;
+        let v: Value =
+            serde_json::from_str(&text).map_err(|e| format!("bad GitHub response: {e}"))?;
+        Ok(v["data"].clone())
+    };
+    for batch in targets.chunks(10) {
+        let mut take = |b: &[(&shadow::Logged, String, String, u64)], data: &Value| {
+            for (i, (e, o, r, _)) in b.iter().enumerate() {
+                let node = &data[format!("p{i}")]["pullRequest"];
+                if node.is_object() {
+                    out.insert(
+                        e.url.clone(),
+                        report::outcome(&format!("{o}/{r}"), node, &e.head),
+                    );
+                }
+            }
+        };
+        match query(batch) {
+            Ok(data) => take(batch, &data),
+            Err(_) => {
+                for one in batch.chunks(1) {
+                    if let Ok(data) = query(one) {
+                        take(one, &data);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Merged pull requests that could be follow-ups, per repo, over the judged
+/// window plus the follow-up days. Returns true when a scan hit its page cap.
+fn fetch_laters(
+    outcomes: &HashMap<String, report::Outcome>,
+) -> (HashMap<String, Vec<report::Later>>, bool) {
+    let mut windows: HashMap<String, (i64, i64)> = HashMap::new();
+    for o in outcomes.values() {
+        if let Some(m) = o.merged_at {
+            let w = windows.entry(o.repo.clone()).or_insert((m, m));
+            w.0 = w.0.min(m);
+            w.1 = w.1.max(m);
+        }
+    }
+    let query = "query=query($q:String!,$after:String){search(query:$q,type:ISSUE,first:50,after:$after){\
+                 pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number title url mergedAt files(first:100){nodes{path}}}}}}";
+    let mut laters = HashMap::new();
+    let mut capped = false;
+    for (repo, (from, to)) in windows {
+        let day = |t: i64| shadow::format_utc(t)[..10].to_string();
+        let q = format!(
+            "q=repo:{repo} is:pr is:merged merged:{}..{}",
+            day(from),
+            day(to + 14 * 86_400)
+        );
+        let mut found = Vec::new();
+        let mut after: Option<String> = None;
+        for page in 0..10 {
+            let cursor = after.as_ref().map(|c| format!("after={c}"));
+            let mut args = vec!["api", "graphql", "-f", query, "-f", q.as_str()];
+            if let Some(c) = &cursor {
+                args.extend(["-f", c.as_str()]);
+            }
+            let Ok(text) = gh(&args) else { break };
+            let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                break;
+            };
+            let s = &v["data"]["search"];
+            found.extend(
+                s["nodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(report::later),
+            );
+            match s["pageInfo"]["endCursor"].as_str() {
+                Some(c) if s["pageInfo"]["hasNextPage"] == true => {
+                    after = Some(c.to_string());
+                    if page == 9 {
+                        capped = true;
+                    }
+                }
+                _ => break,
+            }
+        }
+        laters.insert(repo, found);
+    }
+    (laters, capped)
+}
+
+fn shadow_report(log: &str, rules: &watch::Rules, limit: usize) -> Result<report::Report, String> {
+    let text = std::fs::read_to_string(log).map_err(|e| format!("cannot read {log}: {e}"))?;
+    let entries = report::latest(&shadow::read_log(&text));
+    let outcomes = fetch_outcomes(&entries[..entries.len().min(limit)]);
+    let (laters, capped) = fetch_laters(&outcomes);
+    let mut r = report::summarize(&entries, &outcomes, &laters, rules);
+    r.log = log.to_string();
+    r.follow_up_scan_capped = capped;
+    Ok(r)
+}
+
 fn to_json<T: Serialize>(v: &T) -> Result<String, String> {
     serde_json::to_string(v).map_err(|e| e.to_string())
 }
@@ -627,6 +949,9 @@ fn run() -> Result<(), String> {
     let mut pr_ref = None;
     let mut yes = false;
     let (mut since, mut watch_file, mut all) = (None::<String>, None::<String>, false);
+    let (mut once, mut log, mut limit, mut diff_file) =
+        (false, None::<String>, None::<usize>, None::<String>);
+    let mut sub = None::<String>;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--org" => org = args.next().ok_or("--org needs a value")?,
@@ -654,6 +979,16 @@ fn run() -> Result<(), String> {
             "--all" => all = true,
             "--since" => since = Some(args.next().ok_or("--since needs a date")?),
             "--watch-file" => watch_file = Some(args.next().ok_or("--watch-file needs a path")?),
+            "--once" => once = true,
+            "--log" => log = Some(args.next().ok_or("--log needs a path")?),
+            "--diff-file" => diff_file = Some(args.next().ok_or("--diff-file needs a path")?),
+            "--limit" => {
+                let v = args.next().ok_or("--limit needs a number")?;
+                limit = Some(
+                    v.parse()
+                        .map_err(|_| format!("--limit {v} is not a number"))?,
+                );
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -665,11 +1000,39 @@ fn run() -> Result<(), String> {
             {
                 pr_ref = Some(other.to_string())
             }
+            other if cmd == "shadow" && sub.is_none() && !other.starts_with('-') => {
+                sub = Some(other.to_string())
+            }
             other => return Err(format!("unknown argument {other} (see prq --help)")),
         }
     }
-    if !["list", "next", "pr", "approve", "describe", "watch"].contains(&cmd.as_str()) {
+    if ![
+        "list", "next", "pr", "approve", "describe", "watch", "run", "shadow", "judge",
+    ]
+    .contains(&cmd.as_str())
+    {
         return Err(format!("unknown command {cmd} (see prq --help)"));
+    }
+    if cmd == "run" && !once {
+        return Err("run needs --once: a scheduler starts it every few minutes".into());
+    }
+    let sub = sub.unwrap_or_default();
+    if cmd == "shadow" && !["replay", "report"].contains(&sub.as_str()) {
+        return Err("shadow needs replay or report (see prq --help)".into());
+    }
+
+    if cmd == "judge" {
+        let rules = load_rules(watch_file)?;
+        let path = diff_file.ok_or("judge needs --diff-file PATH")?;
+        println!("{}", to_json(&judge_file(&rules, &path)?)?);
+        return Ok(());
+    }
+
+    if cmd == "shadow" && sub == "report" {
+        let rules = load_rules(watch_file)?;
+        let r = shadow_report(&log_path(log), &rules, limit.unwrap_or(300))?;
+        println!("{}", to_json(&r)?);
+        return Ok(());
     }
 
     if cmd == "describe" {
@@ -743,6 +1106,39 @@ fn run() -> Result<(), String> {
         }
         Ok(prs)
     };
+
+    if cmd == "run" {
+        let rules = load_rules(watch_file)?;
+        // A head whose checks are still running gets judged on a later run, once they finish.
+        let prs: Vec<Pr> = peer_prs(&format!("{open} draft:false"), &mut warnings)?
+            .into_iter()
+            .filter(|p| ["SUCCESS", "FAILURE", "ERROR"].contains(&p.ci.as_str()))
+            .collect();
+        for w in &warnings {
+            eprintln!("prq: warning: {w}");
+        }
+        let summary = shadow_batch(prs, &rules, true, &log_path(log), "run")?;
+        println!("{}", to_json(&summary)?);
+        return Ok(());
+    }
+
+    if cmd == "shadow" {
+        let rules = load_rules(watch_file)?;
+        let date = since.ok_or("shadow replay needs --since YYYY-MM-DD")?;
+        let mut prs = peer_prs(
+            &format!("is:pr is:merged merged:>={date} archived:false"),
+            &mut warnings,
+        )?;
+        prs.sort_by(|a, b| b.created.cmp(&a.created));
+        prs.truncate(limit.unwrap_or(usize::MAX));
+        for w in &warnings {
+            eprintln!("prq: warning: {w}");
+        }
+        let path = log.unwrap_or_else(|| state_file("replay.jsonl"));
+        let summary = shadow_batch(prs, &rules, false, &path, "replay")?;
+        println!("{}", to_json(&summary)?);
+        return Ok(());
+    }
 
     if cmd == "watch" {
         let rules = load_rules(watch_file)?;

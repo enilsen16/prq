@@ -1,0 +1,440 @@
+//! Compares shadow verdicts with what people did with the same pull requests.
+
+use crate::shadow::Logged;
+use crate::watch::Rules;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+
+/// A follow-up fix or revert counts when it merges within this many days.
+const FOLLOW_UP_DAYS: i64 = 14;
+
+/// What happened to one judged pull request.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outcome {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub merged_at: Option<i64>,
+    pub human_approved: bool,
+    pub hours_to_approval: Option<f64>,
+    /// None when the judged head is not among the last commits GitHub returns.
+    pub commits_after_head: Option<usize>,
+    pub files: Vec<String>,
+}
+
+/// A merged pull request that might fix or revert an earlier one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Later {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub merged_at: i64,
+    pub files: Vec<String>,
+}
+
+fn time(v: &Value) -> Option<i64> {
+    v.as_str().and_then(crate::epoch)
+}
+
+fn paths(v: &Value) -> Vec<String> {
+    v["files"]["nodes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| f["path"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Reads one pull request node. A person is a `User` other than the author, so
+/// bot reviews and self-approvals never count as a human approval.
+pub fn outcome(repo: &str, node: &Value, judged_head: &str) -> Outcome {
+    let author = node["author"]["login"].as_str().unwrap_or_default();
+    let approvals: Vec<i64> = node["reviews"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            r["author"]["__typename"] == "User" && r["author"]["login"].as_str() != Some(author)
+        })
+        .filter_map(|r| time(&r["submittedAt"]))
+        .collect();
+    let first = approvals.iter().min().copied();
+    let created = time(&node["createdAt"]);
+    let ready_event = node["timelineItems"]["nodes"]
+        .as_array()
+        .and_then(|a| a.last())
+        .and_then(|e| time(&e["createdAt"]));
+    // A ready event after the approval belongs to a later round, so the clock starts at creation.
+    let ready = match (ready_event, first) {
+        (Some(r), Some(a)) if r <= a => Some(r),
+        (Some(r), None) => Some(r),
+        _ => created,
+    };
+    let commits: Vec<&str> = node["commits"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["commit"]["oid"].as_str())
+        .collect();
+    Outcome {
+        repo: repo.to_string(),
+        number: node["number"].as_u64().unwrap_or(0),
+        title: node["title"].as_str().unwrap_or_default().to_string(),
+        url: node["url"].as_str().unwrap_or_default().to_string(),
+        merged_at: time(&node["mergedAt"]),
+        human_approved: first.is_some(),
+        hours_to_approval: match (ready, first) {
+            (Some(r), Some(a)) => Some(((a - r).max(0)) as f64 / 3600.0),
+            _ => None,
+        },
+        commits_after_head: commits
+            .iter()
+            .position(|c| *c == judged_head)
+            .map(|i| commits.len() - 1 - i),
+        files: paths(node),
+    }
+}
+
+pub fn later(node: &Value) -> Option<Later> {
+    Some(Later {
+        number: node["number"].as_u64()?,
+        url: node["url"].as_str()?.to_string(),
+        title: node["title"].as_str()?.to_string(),
+        merged_at: time(&node["mergedAt"])?,
+        files: paths(node),
+    })
+}
+
+/// A revert names the original in its title. A fix counts when it starts with
+/// "fix" and shares a hand-written file with the original.
+pub fn is_follow_up(p: &Outcome, l: &Later, rules: &Rules) -> bool {
+    let Some(merged) = p.merged_at else {
+        return false;
+    };
+    if l.number == p.number || l.merged_at <= merged {
+        return false;
+    }
+    if l.merged_at - merged > FOLLOW_UP_DAYS * 86_400 {
+        return false;
+    }
+    let title = l.title.to_lowercase();
+    if title.starts_with("revert") {
+        return (!p.title.is_empty() && l.title.contains(&p.title))
+            || l.title.contains(&format!("#{}", p.number));
+    }
+    title.starts_with("fix")
+        && l.files
+            .iter()
+            .any(|f| rules.kind(f) != "generated" && p.files.contains(f))
+}
+
+#[derive(Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerdictStats {
+    pub count: usize,
+    pub merged: usize,
+    pub human_approved: usize,
+    pub approved_no_further_commits: usize,
+    /// Share of the merged ones a person approved with no commit after the judged head.
+    pub approved_no_further_commits_share: Option<f64>,
+    pub with_follow_up: usize,
+    pub median_hours_to_approval: Option<f64>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct FollowUp {
+    pub url: String,
+    pub by: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    pub log: String,
+    pub entries: usize,
+    pub checked: usize,
+    pub unchecked: usize,
+    pub follow_up_scan_capped: bool,
+    pub verdicts: BTreeMap<String, VerdictStats>,
+    pub would_approve_follow_ups: Vec<FollowUp>,
+}
+
+/// The last line for each pull request wins, since a later head supersedes an earlier one.
+pub fn latest(log: &[Logged]) -> Vec<Logged> {
+    let mut by_url: Vec<Logged> = Vec::new();
+    for l in log {
+        by_url.retain(|e| e.url != l.url);
+        by_url.push(l.clone());
+    }
+    by_url
+}
+
+fn median(mut v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    let m = if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    };
+    Some((m * 10.0).round() / 10.0)
+}
+
+pub fn summarize(
+    entries: &[Logged],
+    outcomes: &HashMap<String, Outcome>,
+    laters: &HashMap<String, Vec<Later>>,
+    rules: &Rules,
+) -> Report {
+    let mut report = Report {
+        entries: entries.len(),
+        ..Report::default()
+    };
+    let mut hours: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for e in entries {
+        let stats = report.verdicts.entry(e.verdict.clone()).or_default();
+        stats.count += 1;
+        let Some(o) = outcomes.get(&e.url) else {
+            report.unchecked += 1;
+            continue;
+        };
+        report.checked += 1;
+        if o.merged_at.is_none() {
+            continue;
+        }
+        stats.merged += 1;
+        if o.human_approved {
+            stats.human_approved += 1;
+            if o.commits_after_head == Some(0) {
+                stats.approved_no_further_commits += 1;
+            }
+        }
+        if let Some(h) = o.hours_to_approval {
+            hours.entry(e.verdict.clone()).or_default().push(h);
+        }
+        let by: Vec<String> = laters
+            .get(&o.repo)
+            .into_iter()
+            .flatten()
+            .filter(|l| is_follow_up(o, l, rules))
+            .map(|l| l.url.clone())
+            .collect();
+        if !by.is_empty() {
+            stats.with_follow_up += 1;
+            if e.verdict == "would-approve" {
+                report.would_approve_follow_ups.push(FollowUp {
+                    url: o.url.clone(),
+                    by,
+                });
+            }
+        }
+    }
+    for (verdict, stats) in report.verdicts.iter_mut() {
+        if stats.merged > 0 {
+            let share = stats.approved_no_further_commits as f64 / stats.merged as f64;
+            stats.approved_no_further_commits_share = Some((share * 1000.0).round() / 1000.0);
+        }
+        stats.median_hours_to_approval = median(hours.remove(verdict).unwrap_or_default());
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rules() -> Rules {
+        Rules::from_toml("").unwrap()
+    }
+
+    fn node() -> Value {
+        json!({
+            "number": 7, "title": "feat: add coupons", "url": "https://github.com/acme/shop/pull/7",
+            "createdAt": "2026-03-01T08:00:00Z", "mergedAt": "2026-03-02T12:00:00Z",
+            "author": {"login": "dev1"},
+            "commits": {"nodes": [{"commit": {"oid": "a1"}}, {"commit": {"oid": "b2"}}]},
+            "reviews": {"nodes": [
+                {"author": {"login": "dev1", "__typename": "User"}, "submittedAt": "2026-03-01T09:00:00Z"},
+                {"author": {"login": "helper", "__typename": "Bot"}, "submittedAt": "2026-03-01T09:30:00Z"},
+                {"author": {"login": "dev2", "__typename": "User"}, "submittedAt": "2026-03-01T14:00:00Z"}
+            ]},
+            "timelineItems": {"nodes": [{"createdAt": "2026-03-01T10:00:00Z"}]},
+            "files": {"nodes": [{"path": "shop/coupon.go"}, {"path": "go.sum"}]}
+        })
+    }
+
+    #[test]
+    fn reads_who_approved_and_how_long_it_took() {
+        let o = outcome("acme/shop", &node(), "b2");
+        assert!(o.human_approved);
+        assert_eq!(o.hours_to_approval, Some(4.0));
+        assert_eq!(o.commits_after_head, Some(0));
+        assert_eq!(
+            outcome("acme/shop", &node(), "a1").commits_after_head,
+            Some(1)
+        );
+        assert_eq!(
+            outcome("acme/shop", &node(), "gone").commits_after_head,
+            None
+        );
+        let mut n = node();
+        n["reviews"]["nodes"].as_array_mut().unwrap().pop();
+        let o = outcome("acme/shop", &n, "b2");
+        assert!(!o.human_approved);
+        assert_eq!(o.hours_to_approval, None);
+    }
+
+    fn later(number: u64, title: &str, merged: &str, files: &[&str]) -> Later {
+        Later {
+            number,
+            url: format!("https://github.com/acme/shop/pull/{number}"),
+            title: title.into(),
+            merged_at: crate::epoch(merged).unwrap(),
+            files: files.iter().map(|f| f.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn finds_reverts_and_fixes_within_fourteen_days() {
+        let o = outcome("acme/shop", &node(), "b2");
+        let r = rules();
+        let yes = [
+            later(
+                9,
+                "Revert \"feat: add coupons\"",
+                "2026-03-03T00:00:00Z",
+                &[],
+            ),
+            later(10, "revert #7", "2026-03-03T00:00:00Z", &[]),
+            later(
+                11,
+                "fix: coupon rounding",
+                "2026-03-10T00:00:00Z",
+                &["shop/coupon.go"],
+            ),
+        ];
+        for l in &yes {
+            assert!(is_follow_up(&o, l, &r), "{}", l.title);
+        }
+        let no = [
+            later(
+                12,
+                "fix: coupon rounding",
+                "2026-03-20T00:00:00Z",
+                &["shop/coupon.go"],
+            ),
+            later(13, "fix: lockfile", "2026-03-03T00:00:00Z", &["go.sum"]),
+            later(
+                14,
+                "feat: more coupons",
+                "2026-03-03T00:00:00Z",
+                &["shop/coupon.go"],
+            ),
+            later(
+                15,
+                "Revert \"other\"",
+                "2026-03-03T00:00:00Z",
+                &["shop/coupon.go"],
+            ),
+            later(
+                16,
+                "fix: coupon",
+                "2026-03-01T00:00:00Z",
+                &["shop/coupon.go"],
+            ),
+            later(7, "fix: self", "2026-03-03T00:00:00Z", &["shop/coupon.go"]),
+        ];
+        for l in &no {
+            assert!(!is_follow_up(&o, l, &r), "{}", l.title);
+        }
+    }
+
+    fn logged(url: &str, head: &str, verdict: &str) -> Logged {
+        serde_json::from_value(json!({"url": url, "number": 7, "head": head, "verdict": verdict}))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_last_line_per_pull_request_wins() {
+        let log = vec![
+            logged("u1", "a", "not-ready"),
+            logged("u2", "a", "needs-human"),
+            logged("u1", "b", "would-approve"),
+        ];
+        let l = latest(&log);
+        assert_eq!(l.len(), 2);
+        assert_eq!((l[1].url.as_str(), l[1].head.as_str()), ("u1", "b"));
+    }
+
+    #[test]
+    fn summarizes_per_verdict_and_counts_what_could_not_be_checked() {
+        let url = "https://github.com/acme/shop/pull/7".to_string();
+        let entries = vec![
+            logged(&url, "b2", "would-approve"),
+            logged("https://github.com/acme/shop/pull/8", "c3", "needs-human"),
+        ];
+        let outcomes = HashMap::from([(url.clone(), outcome("acme/shop", &node(), "b2"))]);
+        let laters = HashMap::from([(
+            "acme/shop".to_string(),
+            vec![later(10, "revert #7", "2026-03-03T00:00:00Z", &[])],
+        )]);
+        let r = summarize(&entries, &outcomes, &laters, &rules());
+        assert_eq!((r.entries, r.checked, r.unchecked), (2, 1, 1));
+        let wa = &r.verdicts["would-approve"];
+        assert_eq!(
+            (
+                wa.count,
+                wa.merged,
+                wa.human_approved,
+                wa.approved_no_further_commits
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(wa.approved_no_further_commits_share, Some(1.0));
+        assert_eq!(wa.median_hours_to_approval, Some(4.0));
+        assert_eq!(wa.with_follow_up, 1);
+        assert_eq!(
+            r.would_approve_follow_ups[0].by,
+            vec!["https://github.com/acme/shop/pull/10"]
+        );
+        assert_eq!(r.verdicts["needs-human"].count, 1);
+        let v = serde_json::to_value(&r).unwrap();
+        for k in [
+            "log",
+            "entries",
+            "checked",
+            "unchecked",
+            "followUpScanCapped",
+            "verdicts",
+            "wouldApproveFollowUps",
+        ] {
+            assert!(v.get(k).is_some(), "{k}");
+        }
+        for k in [
+            "count",
+            "merged",
+            "humanApproved",
+            "approvedNoFurtherCommits",
+            "approvedNoFurtherCommitsShare",
+            "withFollowUp",
+            "medianHoursToApproval",
+        ] {
+            assert!(v["verdicts"]["would-approve"].get(k).is_some(), "{k}");
+        }
+    }
+
+    #[test]
+    fn median_handles_odd_even_and_empty() {
+        assert_eq!(median(vec![]), None);
+        assert_eq!(median(vec![3.0, 1.0, 2.0]), Some(2.0));
+        assert_eq!(median(vec![4.0, 1.0, 2.0, 3.0]), Some(2.5));
+    }
+}

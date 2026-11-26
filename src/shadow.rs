@@ -38,10 +38,7 @@ pub struct LogLine {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Logged {
-    #[serde(default)]
-    pub repo: String,
     pub url: String,
-    pub number: u64,
     pub head: String,
     pub verdict: String,
     #[serde(default)]
