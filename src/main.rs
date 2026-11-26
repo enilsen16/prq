@@ -10,6 +10,7 @@ mod verdict;
 mod watch;
 
 use classify::{classify, Item, Pr, Review, Turn};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -259,11 +260,19 @@ struct PageInfo {
     end_cursor: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-struct Search {
+#[derive(Deserialize)]
+#[serde(bound = "T: DeserializeOwned", rename_all = "camelCase")]
+struct Page<T> {
+    #[serde(default)]
     page_info: PageInfo,
-    nodes: Vec<Node>,
+    #[serde(default = "Vec::new")]
+    nodes: Vec<T>,
+}
+
+#[derive(Deserialize)]
+#[serde(bound = "T: DeserializeOwned")]
+struct SearchData<T> {
+    search: Page<T>,
 }
 
 #[derive(Deserialize, Default)]
@@ -274,15 +283,14 @@ struct RepoData {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Data {
-    search: Search,
+struct RepoQuery {
     repository: Option<RepoData>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Response {
-    data: Data,
+#[derive(Deserialize)]
+#[serde(bound = "T: DeserializeOwned")]
+struct Response<T> {
+    data: Option<T>,
 }
 
 #[derive(Serialize)]
@@ -308,40 +316,64 @@ fn gh(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn graphql(args: &[&str]) -> Result<Data, String> {
+/// Runs one GraphQL call and returns its `data`, typed or as a `Value`.
+fn graphql<T: DeserializeOwned>(args: &[&str]) -> Result<T, String> {
     let mut full = vec!["api", "graphql"];
     full.extend(args);
-    let resp: Response =
+    let resp: Response<T> =
         serde_json::from_str(&gh(&full)?).map_err(|e| format!("bad GitHub response: {e}"))?;
-    Ok(resp.data)
+    resp.data
+        .ok_or_else(|| "GitHub response has no data".to_string())
 }
 
-fn search(q: &str) -> Result<Vec<Pr>, String> {
+/// The most pages a scan for follow-up pull requests reads.
+const MAX_PAGES: usize = 10;
+
+/// Pages through a pull request search, `first` nodes a page, until it ends,
+/// `limit` nodes are in, or `max_pages` pages are read. True means the page cap
+/// stopped it with more left.
+fn search_pages<T: DeserializeOwned>(
+    q: &str,
+    fields: &str,
+    first: u32,
+    max_pages: usize,
+    limit: usize,
+) -> Result<(Vec<T>, bool), String> {
     let query = format!(
-        "query=query($q:String!,$after:String){{search(query:$q,type:ISSUE,first:30,after:$after){{\
-         pageInfo{{hasNextPage endCursor}} nodes{{... on PullRequest{{{FIELDS}}}}}}}}}"
+        "query=query($q:String!,$after:String){{search(query:$q,type:ISSUE,first:{first},after:$after){{\
+         pageInfo{{hasNextPage endCursor}} nodes{{... on PullRequest{{{fields}}}}}}}}}"
     );
     let qarg = format!("q={q}");
-    let mut prs = Vec::new();
+    let mut nodes = Vec::new();
     let mut after: Option<String> = None;
-    loop {
+    for _ in 0..max_pages {
         let mut args = vec!["-f", query.as_str(), "-f", qarg.as_str()];
         let cursor = after.as_ref().map(|c| format!("after={c}"));
         if let Some(c) = &cursor {
             args.extend(["-f", c.as_str()]);
         }
-        let page = graphql(&args)?.search;
-        prs.extend(
-            page.nodes
-                .into_iter()
-                .filter(|n| !n.url.is_empty())
-                .map(Node::into_pr),
-        );
+        let page = graphql::<SearchData<T>>(&args)?.search;
+        nodes.extend(page.nodes);
+        if nodes.len() >= limit {
+            nodes.truncate(limit);
+            return Ok((nodes, false));
+        }
         match page.page_info.end_cursor {
             Some(c) if page.page_info.has_next_page => after = Some(c),
-            _ => return Ok(prs),
+            _ => return Ok((nodes, false)),
         }
     }
+    Ok((nodes, true))
+}
+
+/// At most `limit` pull requests, in the order the query sorts them.
+fn search(q: &str, limit: usize) -> Result<Vec<Pr>, String> {
+    let (nodes, _) = search_pages::<Node>(q, FIELDS, 30, usize::MAX, limit)?;
+    Ok(nodes
+        .into_iter()
+        .filter(|n| !n.url.is_empty())
+        .map(Node::into_pr)
+        .collect())
 }
 
 /// Splits a PR reference into owner, repo and number.
@@ -372,7 +404,7 @@ fn fetch_one(owner: &str, repo: &str, number: u64) -> Result<Pr, String> {
         format!("r={repo}"),
         format!("n={number}"),
     );
-    graphql(&["-f", &query, "-f", &o, "-f", &r, "-F", &n])?
+    graphql::<RepoQuery>(&["-f", &query, "-f", &o, "-f", &r, "-F", &n])?
         .repository
         .and_then(|d| d.pull_request)
         .map(Node::into_pr)
@@ -606,10 +638,11 @@ fn search_author(
     repos: &[String],
     filters: &str,
     login: &str,
+    limit: usize,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Pr>, String> {
     if login == "@me" || searchable_in_org(org, login)? {
-        return search(&format!("org:{org} {filters} author:{login}"));
+        return search(&format!("org:{org} {filters} author:{login}"), limit);
     }
     if repos.is_empty() {
         warnings.push(format!(
@@ -620,7 +653,7 @@ fn search_author(
     let mut prs = Vec::new();
     for chunk in repos.chunks(6) {
         let scope: String = chunk.iter().map(|r| format!("repo:{r} ")).collect();
-        prs.extend(search(&format!("{scope}{filters} author:{login}"))?);
+        prs.extend(search(&format!("{scope}{filters} author:{login}"), limit)?);
     }
     Ok(prs)
 }
@@ -835,61 +868,63 @@ reviews(first:100,states:[APPROVED]){nodes{submittedAt author{login __typename}}
 timelineItems(itemTypes:[READY_FOR_REVIEW_EVENT],last:1){nodes{... on ReadyForReviewEvent{createdAt}}} \
 files(first:100){nodes{path}}";
 
-/// Asks for up to ten pull requests per GraphQL call. If a call fails, its
-/// pull requests are asked for one by one, so one bad entry costs only itself.
+type Target<'a> = (&'a shadow::Logged, String, String, u64);
+
+/// Asks for up to ten pull requests per GraphQL call, a few calls at a time. A
+/// failed call is split in half and asked again, so one bad entry costs only itself.
 fn fetch_outcomes(entries: &[shadow::Logged]) -> HashMap<String, report::Outcome> {
-    let mut out = HashMap::new();
-    let targets: Vec<(&shadow::Logged, String, String, u64)> = entries
+    let targets: Vec<Target> = entries
         .iter()
         .filter_map(|e| {
             let (o, r, n) = parse_ref(&e.url, "").ok()?;
             (plain_name(&o) && plain_name(&r)).then_some((e, o, r, n))
         })
         .collect();
-    let query = |batch: &[(&shadow::Logged, String, String, u64)]| -> Result<Value, String> {
-        let parts: String = batch
+    let batches: Vec<&[Target]> = targets.chunks(10).collect();
+    parallel::parallel_map(&batches, 4, |b| outcomes_of(b))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+}
+
+fn outcomes_of(batch: &[Target]) -> Vec<(String, report::Outcome)> {
+    let parts: String = batch
+        .iter()
+        .enumerate()
+        .map(|(i, (_, o, r, n))| {
+            format!("p{i}: repository(owner:\"{o}\",name:\"{r}\"){{pullRequest(number:{n}){{{OUTCOME_FIELDS}}}}} ")
+        })
+        .collect();
+    match graphql::<Value>(&["-f", &format!("query=query{{{parts}}}")]) {
+        Ok(data) => batch
             .iter()
             .enumerate()
-            .map(|(i, (_, o, r, n))| {
-                format!("p{i}: repository(owner:\"{o}\",name:\"{r}\"){{pullRequest(number:{n}){{{OUTCOME_FIELDS}}}}} ")
-            })
-            .collect();
-        let text = gh(&["api", "graphql", "-f", &format!("query=query{{{parts}}}")])?;
-        let v: Value =
-            serde_json::from_str(&text).map_err(|e| format!("bad GitHub response: {e}"))?;
-        Ok(v["data"].clone())
-    };
-    for batch in targets.chunks(10) {
-        let mut take = |b: &[(&shadow::Logged, String, String, u64)], data: &Value| {
-            for (i, (e, o, r, _)) in b.iter().enumerate() {
+            .filter_map(|(i, (e, o, r, _))| {
                 let node = &data[format!("p{i}")]["pullRequest"];
-                if node.is_object() {
-                    out.insert(
+                node.is_object().then(|| {
+                    (
                         e.url.clone(),
                         report::outcome(&format!("{o}/{r}"), node, &e.head),
-                    );
-                }
-            }
-        };
-        match query(batch) {
-            Ok(data) => take(batch, &data),
-            Err(_) => {
-                for one in batch.chunks(1) {
-                    if let Ok(data) = query(one) {
-                        take(one, &data);
-                    }
-                }
-            }
+                    )
+                })
+            })
+            .collect(),
+        Err(_) if batch.len() > 1 => {
+            let (a, b) = batch.split_at(batch.len() / 2);
+            let mut out = outcomes_of(a);
+            out.extend(outcomes_of(b));
+            out
         }
+        Err(_) => Vec::new(),
     }
-    out
 }
 
 /// Merged pull requests that could be follow-ups, per repo, over the judged
 /// window plus the follow-up days. Returns true when a scan hit its page cap.
 fn fetch_laters(
     outcomes: &HashMap<String, report::Outcome>,
-) -> (HashMap<String, Vec<report::Later>>, bool) {
+) -> Result<(HashMap<String, Vec<report::Later>>, bool), String> {
     let mut windows: HashMap<String, (i64, i64)> = HashMap::new();
     for o in outcomes.values() {
         if let Some(m) = o.merged_at {
@@ -898,57 +933,28 @@ fn fetch_laters(
             w.1 = w.1.max(m);
         }
     }
-    let query = "query=query($q:String!,$after:String){search(query:$q,type:ISSUE,first:50,after:$after){\
-                 pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number title url mergedAt files(first:100){nodes{path}}}}}}";
     let mut laters = HashMap::new();
     let mut capped = false;
     for (repo, (from, to)) in windows {
         let day = |t: i64| shadow::format_utc(t)[..10].to_string();
         let q = format!(
-            "q=repo:{repo} is:pr is:merged merged:{}..{}",
+            "repo:{repo} is:pr is:merged merged:{}..{}",
             day(from),
-            day(to + 14 * 86_400)
+            day(to + report::FOLLOW_UP_DAYS * 86_400)
         );
-        let mut found = Vec::new();
-        let mut after: Option<String> = None;
-        for page in 0..10 {
-            let cursor = after.as_ref().map(|c| format!("after={c}"));
-            let mut args = vec!["api", "graphql", "-f", query, "-f", q.as_str()];
-            if let Some(c) = &cursor {
-                args.extend(["-f", c.as_str()]);
-            }
-            let Ok(text) = gh(&args) else { break };
-            let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                break;
-            };
-            let s = &v["data"]["search"];
-            found.extend(
-                s["nodes"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(report::later),
-            );
-            match s["pageInfo"]["endCursor"].as_str() {
-                Some(c) if s["pageInfo"]["hasNextPage"] == true => {
-                    after = Some(c.to_string());
-                    if page == 9 {
-                        capped = true;
-                    }
-                }
-                _ => break,
-            }
-        }
-        laters.insert(repo, found);
+        let fields = "number title url mergedAt files(first:100){nodes{path}}";
+        let (nodes, hit_cap) = search_pages::<Value>(&q, fields, 50, MAX_PAGES, usize::MAX)?;
+        capped |= hit_cap;
+        laters.insert(repo, nodes.iter().filter_map(report::later).collect());
     }
-    (laters, capped)
+    Ok((laters, capped))
 }
 
 fn shadow_report(log: &str, rules: &watch::Rules, limit: usize) -> Result<report::Report, String> {
     let text = std::fs::read_to_string(log).map_err(|e| format!("cannot read {log}: {e}"))?;
     let entries = report::latest(&shadow::read_log(&text));
     let outcomes = fetch_outcomes(&entries[..entries.len().min(limit)]);
-    let (laters, capped) = fetch_laters(&outcomes);
+    let (laters, capped) = fetch_laters(&outcomes)?;
     let mut r = report::summarize(&entries, &outcomes, &laters, rules);
     r.log = log.to_string();
     r.follow_up_scan_capped = capped;
@@ -1124,22 +1130,23 @@ fn run() -> Result<(), String> {
         })
         .collect();
     let mut warnings = Vec::new();
-    let peer_prs = |filters: &str, warnings: &mut Vec<String>| -> Result<Vec<Pr>, String> {
-        let mut prs: Vec<Pr> = Vec::new();
-        for login in &peers {
-            for pr in search_author(&org, &repos, filters, login, warnings)? {
-                if !prs.iter().any(|p| p.url == pr.url) {
-                    prs.push(pr);
+    let peer_prs =
+        |filters: &str, limit: usize, warnings: &mut Vec<String>| -> Result<Vec<Pr>, String> {
+            let mut prs: Vec<Pr> = Vec::new();
+            for login in &peers {
+                for pr in search_author(&org, &repos, filters, login, limit, warnings)? {
+                    if !prs.iter().any(|p| p.url == pr.url) {
+                        prs.push(pr);
+                    }
                 }
             }
-        }
-        Ok(prs)
-    };
+            Ok(prs)
+        };
 
     if cmd == "run" {
         let rules = load_rules(watch_file)?;
         // A head whose checks are still running gets judged on a later run, once they finish.
-        let prs: Vec<Pr> = peer_prs(&format!("{open} draft:false"), &mut warnings)?
+        let prs: Vec<Pr> = peer_prs(&format!("{open} draft:false"), usize::MAX, &mut warnings)?
             .into_iter()
             .filter(|p| ["SUCCESS", "FAILURE", "ERROR"].contains(&p.ci.as_str()))
             .collect();
@@ -1154,12 +1161,15 @@ fn run() -> Result<(), String> {
     if cmd == "shadow" {
         let rules = load_rules(watch_file)?;
         let date = since.ok_or("shadow replay needs --since YYYY-MM-DD")?;
+        // Each search returns its newest first, so the newest across them all are in.
+        let limit = limit.unwrap_or(usize::MAX);
         let mut prs = peer_prs(
-            &format!("is:pr is:merged merged:>={date} archived:false"),
+            &format!("is:pr is:merged merged:>={date} archived:false sort:created-desc"),
+            limit,
             &mut warnings,
         )?;
         prs.sort_by(|a, b| b.created.cmp(&a.created));
-        prs.truncate(limit.unwrap_or(usize::MAX));
+        prs.truncate(limit);
         for w in &warnings {
             eprintln!("prq: warning: {w}");
         }
@@ -1175,7 +1185,7 @@ fn run() -> Result<(), String> {
             Some(date) => format!("is:pr is:merged merged:>={date} archived:false"),
             None => format!("{open} draft:false"),
         };
-        let prs = peer_prs(&filters, &mut warnings)?;
+        let prs = peer_prs(&filters, usize::MAX, &mut warnings)?;
         let mut list = watch_prs(&org, prs, &rules, all)?;
         warnings.append(&mut list.warnings);
         for w in &warnings {
@@ -1186,12 +1196,12 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let mut items: Vec<Item> = peer_prs(&format!("{open} draft:false"), &mut warnings)?
+    let mut items: Vec<Item> = peer_prs(&format!("{open} draft:false"), usize::MAX, &mut warnings)?
         .into_iter()
         .map(|p| classify(p, &me))
         .collect();
     items.extend(
-        search(&format!("org:{org} {open} author:{me}"))?
+        search(&format!("org:{org} {open} author:{me}"), usize::MAX)?
             .into_iter()
             .map(|p| classify(p, &me)),
     );

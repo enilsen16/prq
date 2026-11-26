@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 /// A follow-up fix or revert counts when it merges within this many days.
-const FOLLOW_UP_DAYS: i64 = 14;
+pub const FOLLOW_UP_DAYS: i64 = 14;
 
 /// What happened to one judged pull request.
 #[derive(Clone, Debug, Default, PartialEq)]
