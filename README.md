@@ -90,7 +90,7 @@ For each pull request:
 
 `prq shadow replay --since DATE` runs the same steps over merged pull requests. `prq shadow report` compares a log's verdicts with what people did afterwards.
 
-The judge is off until the watch file has a `[judge]` section. The model and the questions are settings, see `watch.example.toml`.
+The judge is off until the watch file has a `[judge]` section, and with the judge off no pull request gets `would-approve`. The model and the questions are settings, see `watch.example.toml`.
 
 ## Develop
 
