@@ -71,6 +71,17 @@ pub fn seen(log: &[Logged]) -> HashSet<String> {
         .collect()
 }
 
+/// The key of a head that has a final verdict.
+pub fn head_key(url: &str, head: &str) -> String {
+    key(url, head, &[])
+}
+
+/// The keys of every head the log has settled, for a caller that wants to leave
+/// those pull requests out before it reads their details.
+pub fn settled(log: &str) -> Result<HashSet<String>, String> {
+    Ok(seen(&read_log(&read_optional(log)?)))
+}
+
 pub fn already_judged(seen: &HashSet<String>, pr: &Pr, not_ready: &[&str]) -> bool {
     seen.contains(&key(&pr.url, &pr.head, not_ready))
 }
@@ -535,8 +546,11 @@ new file mode 100644
         let s = seen(&read_log(&log));
         let mut p = pr();
         assert!(already_judged(&s, &p, &[]));
+        // The same answer is available from the URL and head alone, before any details are read.
+        assert!(s.contains(&head_key(&p.url, &p.head)));
         p.head = "def456".into();
         assert!(!already_judged(&s, &p, &[]));
+        assert!(!s.contains(&head_key(&p.url, &p.head)));
     }
 
     #[test]
@@ -547,6 +561,8 @@ new file mode 100644
         assert!(already_judged(&s, &p, &["ci-pending"]));
         assert!(!already_judged(&s, &p, &["open-threads"]));
         assert!(!already_judged(&s, &p, &[]));
+        // So a not-ready head is never left out before its details are read.
+        assert!(!s.contains(&head_key(&p.url, &p.head)));
     }
 
     #[test]

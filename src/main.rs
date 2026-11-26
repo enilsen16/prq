@@ -7,13 +7,17 @@ mod github;
 mod judge;
 mod parallel;
 mod report;
+mod searchable;
 mod shadow;
 mod time;
 mod verdict;
 mod watch;
 
 use classify::{classify, Forge, Item, Pr, Turn};
-use github::{fetch_diff, fetch_one, fetch_prs, gh, parse_ref, search_authors_ids, DiffFetch};
+use github::{
+    fetch_diff, fetch_one, fetch_prs, gh, parse_ref, search_authors, DiffFetch, HEAD_FIELDS,
+    ID_FIELDS,
+};
 use serde::Serialize;
 
 const USAGE: &str = "usage: prq <command> [flags]
@@ -603,20 +607,39 @@ fn run() -> Result<(), String> {
     let peer_prs =
         |filters: &str, limit: usize, warnings: &mut Vec<String>| -> Result<Vec<Pr>, String> {
             let (ids, mut found) =
-                search_authors_ids(&org, &repos, &peer_searches(filters), limit)?;
+                search_authors(&org, &repos, &peer_searches(filters), ID_FIELDS, limit)?;
             warnings.append(&mut found);
             fetch_prs(&ids)
         };
 
     if cmd == "run" {
         let rules = load_rules(watch_file)?;
+        let log = shadow::log_path(log);
         // A head whose checks are still running gets judged on a later run, once they finish.
-        let prs: Vec<Pr> = peer_prs(&format!("{open} draft:false"), usize::MAX, &mut warnings)?
+        let finished = |ci: &str| ["SUCCESS", "FAILURE", "ERROR"].contains(&ci);
+        let (found, mut w) = search_authors(
+            &org,
+            &repos,
+            &peer_searches(&format!("{open} draft:false")),
+            HEAD_FIELDS,
+            usize::MAX,
+        )?;
+        warnings.append(&mut w);
+        // The search already says where each head is. A head with a final verdict
+        // in the log has nothing left to read, so its details are not fetched.
+        let settled = shadow::settled(&log)?;
+        let (done, open): (Vec<_>, Vec<_>) = found
             .into_iter()
-            .filter(|p| ["SUCCESS", "FAILURE", "ERROR"].contains(&p.ci.as_str()))
+            .filter(|f| finished(&f.ci))
+            .partition(|f| settled.contains(&shadow::head_key(&f.url, &f.head)));
+        let prs: Vec<Pr> = fetch_prs(&open)?
+            .into_iter()
+            .filter(|p| finished(&p.ci))
             .collect();
         print_warnings(&warnings);
-        let summary = shadow::batch(prs, &rules, true, &shadow::log_path(log), "run")?;
+        let mut summary = shadow::batch(prs, &rules, true, &log, "run")?;
+        summary.checked += done.len();
+        summary.skipped += done.len();
         println!("{}", to_json(&summary)?);
         return Ok(());
     }
@@ -684,7 +707,7 @@ fn run() -> Result<(), String> {
         }
         let mut searches = peer_searches(&format!("{open} draft:false"));
         searches.push(("@me", open.to_string()));
-        let (ids, found) = search_authors_ids(&org, &repos, &searches, usize::MAX)?;
+        let (ids, found) = search_authors(&org, &repos, &searches, ID_FIELDS, usize::MAX)?;
         let items = fetch_prs(&ids)?
             .into_iter()
             .map(|p| classify(p, &me))

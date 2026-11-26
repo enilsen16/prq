@@ -4,6 +4,7 @@ use crate::classify::{Forge, Pr, Review};
 use crate::diff;
 use crate::parallel::parallel_map;
 use crate::report;
+use crate::searchable;
 use crate::shadow::Logged;
 use crate::time::format_utc;
 use serde::de::DeserializeOwned;
@@ -279,10 +280,30 @@ fn search_pages<T: DeserializeOwned>(
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default)]
-struct IdNode {
+#[serde(default, rename_all = "camelCase")]
+struct FoundNode {
     id: String,
+    url: String,
+    head_ref_oid: String,
+    commits: Nodes<CommitNode>,
 }
+
+/// What a search returns for one pull request. Only `id` is set unless the
+/// search asks for `HEAD_FIELDS`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Found {
+    pub id: String,
+    pub url: String,
+    pub head: String,
+    pub ci: String,
+}
+
+/// Search fields for a caller that only needs to find pull requests.
+pub const ID_FIELDS: &str = "id";
+/// Search fields that also say where each head is and how its checks ended, so
+/// a caller can leave out pull requests it has nothing new to learn about.
+pub const HEAD_FIELDS: &str =
+    "id url headRefOid commits(last:1){nodes{commit{statusCheckRollup{state}}}}";
 
 #[derive(Deserialize)]
 struct NodesData {
@@ -293,25 +314,38 @@ struct NodesData {
 const DETAIL_BATCH: usize = 20;
 const DETAIL_WORKERS: usize = 12;
 
-/// The node IDs of at most `limit` pull requests, in the order the query sorts them.
+/// At most `limit` pull requests, in the order the query sorts them.
 ///
 /// GitHub spends about as long on each pull request's full fields whatever the
 /// page size, and search pages can only be read one after another. So a search
-/// asks for bare IDs, which is fast, and `fetch_prs` reads the fields in parallel.
-pub fn search_ids(q: &str, limit: usize) -> Result<Vec<String>, String> {
-    let (nodes, _) = search_pages::<IdNode>(q, "id", 100, usize::MAX, limit)?;
+/// asks for a few light fields, which is fast, and `fetch_prs` reads the fields in parallel.
+pub fn search_found(q: &str, fields: &str, limit: usize) -> Result<Vec<Found>, String> {
+    let (nodes, _) = search_pages::<FoundNode>(q, fields, 100, usize::MAX, limit)?;
     Ok(nodes
         .into_iter()
-        .map(|n| n.id)
-        .filter(|id| !id.is_empty())
+        .filter(|n| !n.id.is_empty())
+        .map(|n| Found {
+            id: n.id,
+            url: n.url,
+            head: n.head_ref_oid,
+            ci: n
+                .commits
+                .nodes
+                .into_iter()
+                .next()
+                .and_then(|c| c.commit.status_check_rollup)
+                .map(|s| s.state)
+                .unwrap_or_default(),
+        })
         .collect())
 }
 
 /// The IDs with repeats dropped, keeping the first place each one appears.
-fn unique_ids(ids: &[String]) -> Vec<&str> {
+fn unique_ids(found: &[Found]) -> Vec<&str> {
     let mut seen = std::collections::HashSet::new();
-    ids.iter()
-        .map(String::as_str)
+    found
+        .iter()
+        .map(|f| f.id.as_str())
         .filter(|id| seen.insert(*id))
         .collect()
 }
@@ -334,10 +368,10 @@ fn nodes_query(ids: &[&str]) -> Result<String, String> {
 }
 
 /// Reads the full fields of each pull request, a batch at a time on a few
-/// workers. The result keeps the order of `ids`, and one failed batch fails the
+/// workers. The result keeps the order of `found`, and one failed batch fails the
 /// call, so a caller never mistakes a partial answer for the whole list.
-pub fn fetch_prs(ids: &[String]) -> Result<Vec<Pr>, String> {
-    let ids = unique_ids(ids);
+pub fn fetch_prs(found: &[Found]) -> Result<Vec<Pr>, String> {
+    let ids = unique_ids(found);
     let batches: Vec<&[&str]> = ids.chunks(DETAIL_BATCH).collect();
     let fetched = parallel_map(&batches, DETAIL_WORKERS, |batch| {
         let query = nodes_query(batch)?;
@@ -457,17 +491,48 @@ fn searchable_in_org(org: &str, login: &str) -> Result<bool, String> {
 }
 
 /// The IDs of one author's pull requests: org-wide when GitHub allows it, else repo by repo.
-fn search_author_ids(
+fn search_author(
     org: &str,
     repos: &[String],
     filters: &str,
+    fields: &str,
     login: &str,
     limit: usize,
     warnings: &mut Vec<String>,
-) -> Result<Vec<String>, String> {
-    let org_wide = || search_ids(&format!("org:{org} {filters} author:{login}"), limit);
+) -> Result<Vec<Found>, String> {
+    let org_wide = || {
+        search_found(
+            &format!("org:{org} {filters} author:{login}"),
+            fields,
+            limit,
+        )
+    };
     if login == "@me" {
         return org_wide();
+    }
+    let by_repo = |warnings: &mut Vec<String>| -> Result<Vec<Found>, String> {
+        if repos.is_empty() {
+            warnings.push(format!(
+                "GitHub search cannot list pull requests by {login} across {org}. Set PRQ_REPOS or --repos to the repositories to scan."
+            ));
+            return Ok(Vec::new());
+        }
+        let chunks: Vec<&[String]> = repos.chunks(6).collect();
+        let found = parallel_map(&chunks, chunks.len(), |chunk| {
+            let scope: String = chunk.iter().map(|r| format!("repo:{r} ")).collect();
+            search_found(&format!("{scope}{filters} author:{login}"), fields, limit)
+        });
+        let mut all = Vec::new();
+        for chunk in found {
+            all.extend(chunk??);
+        }
+        Ok(all)
+    };
+    // The answer rarely changes, so it is kept for a day and the check is not sent again.
+    match searchable::recall(org, login) {
+        Some(true) => return org_wide(),
+        Some(false) => return by_repo(warnings),
+        None => {}
     }
     // The org-wide search runs while GitHub is asked if it can see this author, so the check costs no extra time.
     let (searchable, found) = std::thread::scope(|scope| {
@@ -480,39 +545,27 @@ fn search_author_ids(
             found,
         )
     });
-    if searchable? {
+    let searchable = searchable?;
+    searchable::remember(org, login, searchable);
+    if searchable {
         return found;
     }
-    if repos.is_empty() {
-        warnings.push(format!(
-            "GitHub search cannot list pull requests by {login} across {org}. Set PRQ_REPOS or --repos to the repositories to scan."
-        ));
-        return Ok(Vec::new());
-    }
-    let chunks: Vec<&[String]> = repos.chunks(6).collect();
-    let found = parallel_map(&chunks, chunks.len(), |chunk| {
-        let scope: String = chunk.iter().map(|r| format!("repo:{r} ")).collect();
-        search_ids(&format!("{scope}{filters} author:{login}"), limit)
-    });
-    let mut ids = Vec::new();
-    for chunk in found {
-        ids.extend(chunk??);
-    }
-    Ok(ids)
+    by_repo(warnings)
 }
 
-/// The IDs for several (author, filters) searches, run at once because they do
-/// not depend on each other. Returns the IDs in the order of `searches`, and
-/// any warnings.
-pub fn search_authors_ids(
+/// The pull requests for several (author, filters) searches, run at once
+/// because they do not depend on each other. Returns them in the order of
+/// `searches`, and any warnings.
+pub fn search_authors(
     org: &str,
     repos: &[String],
     searches: &[(&str, String)],
+    fields: &str,
     limit: usize,
-) -> Result<(Vec<String>, Vec<String>), String> {
+) -> Result<(Vec<Found>, Vec<String>), String> {
     let found = parallel_map(searches, searches.len(), |(login, filters)| {
         let mut warnings = Vec::new();
-        search_author_ids(org, repos, filters, login, limit, &mut warnings)
+        search_author(org, repos, filters, fields, login, limit, &mut warnings)
             .map(|ids| (ids, warnings))
     });
     let (mut ids, mut warnings) = (Vec::new(), Vec::new());
@@ -624,10 +677,35 @@ mod fetch_tests {
     use super::*;
 
     #[test]
+    fn a_search_node_gives_the_head_and_how_its_checks_ended() {
+        let node: FoundNode = serde_json::from_str(
+            r#"{"id":"PR_1","url":"https://example.test/o/r/pull/1","headRefOid":"abc",
+                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(node.head_ref_oid, "abc");
+        assert_eq!(
+            node.commits.nodes[0]
+                .commit
+                .status_check_rollup
+                .as_ref()
+                .unwrap()
+                .state,
+            "SUCCESS"
+        );
+        // A search that asks only for the ID still parses.
+        let bare: FoundNode = serde_json::from_str(r#"{"id":"PR_2"}"#).unwrap();
+        assert!(bare.head_ref_oid.is_empty() && bare.commits.nodes.is_empty());
+    }
+
+    #[test]
     fn repeated_ids_are_fetched_once_in_first_seen_order() {
-        let ids: Vec<String> = ["b", "a", "b", "c", "a"]
+        let ids: Vec<Found> = ["b", "a", "b", "c", "a"]
             .iter()
-            .map(|s| s.to_string())
+            .map(|s| Found {
+                id: s.to_string(),
+                ..Found::default()
+            })
             .collect();
         assert_eq!(unique_ids(&ids), vec!["b", "a", "c"]);
     }
