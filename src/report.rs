@@ -48,6 +48,20 @@ fn paths(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// When the wait for a review or approval began: at the ready-for-review event, or at creation.
+/// A ready event after the stop belongs to a later round, so the clock then starts at creation.
+pub fn clock_start(
+    created: Option<i64>,
+    ready_event: Option<i64>,
+    stop: Option<i64>,
+) -> Option<i64> {
+    match (ready_event, stop) {
+        (Some(r), Some(a)) if r <= a => Some(r),
+        (Some(r), None) => Some(r),
+        _ => created,
+    }
+}
+
 /// Reads one pull request node. A person is a `User` other than the author, so
 /// bot reviews and self-approvals never count as a human approval.
 pub fn outcome(repo: &str, node: &Value, judged_head: &str) -> Outcome {
@@ -67,12 +81,7 @@ pub fn outcome(repo: &str, node: &Value, judged_head: &str) -> Outcome {
         .as_array()
         .and_then(|a| a.last())
         .and_then(|e| time(&e["createdAt"]));
-    // A ready event after the approval belongs to a later round, so the clock starts at creation.
-    let ready = match (ready_event, first) {
-        (Some(r), Some(a)) if r <= a => Some(r),
-        (Some(r), None) => Some(r),
-        _ => created,
-    };
+    let ready = clock_start(created, ready_event, first);
     let commits: Vec<&str> = node["commits"]["nodes"]
         .as_array()
         .into_iter()
@@ -177,7 +186,7 @@ pub fn latest(log: &[Logged]) -> Vec<Logged> {
         .collect()
 }
 
-fn median(mut v: Vec<f64>) -> Option<f64> {
+pub fn median(mut v: Vec<f64>) -> Option<f64> {
     if v.is_empty() {
         return None;
     }

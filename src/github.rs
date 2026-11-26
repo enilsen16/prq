@@ -352,6 +352,10 @@ fn unique_ids(found: &[Found]) -> Vec<&str> {
 
 /// The IDs go into the query text, so anything but a plain node ID is refused.
 fn nodes_query(ids: &[&str]) -> Result<String, String> {
+    nodes_query_for(ids, FIELDS)
+}
+
+fn nodes_query_for(ids: &[&str], fields: &str) -> Result<String, String> {
     if let Some(bad) = ids.iter().find(|id| {
         id.is_empty()
             || !id
@@ -362,7 +366,7 @@ fn nodes_query(ids: &[&str]) -> Result<String, String> {
     }
     let list: Vec<String> = ids.iter().map(|id| format!("\"{id}\"")).collect();
     Ok(format!(
-        "query=query{{nodes(ids:[{}]){{... on PullRequest{{{FIELDS}}}}}}}",
+        "query=query{{nodes(ids:[{}]){{... on PullRequest{{{fields}}}}}}}",
         list.join(",")
     ))
 }
@@ -469,6 +473,38 @@ fn http_status(err: &str) -> Option<u16> {
 /// GitHub's search refuses some accounts under an org-wide scope and, in a query
 /// that names several authors, drops them without an error. Asking about one
 /// author at a time is the only way to see the refusal.
+/// What the weekly numbers need from a merged pull request. Counts stand in for
+/// lists where a list would cost a page per pull request.
+const STATS_FIELDS: &str = "title createdAt author{login} repository{nameWithOwner} \
+commits{totalCount} reviewThreads{totalCount} \
+timelineItems(itemTypes:[READY_FOR_REVIEW_EVENT],last:1){nodes{... on ReadyForReviewEvent{createdAt}}} \
+reviews(first:100){totalCount nodes{state submittedAt author{login __typename}}}";
+
+/// The raw nodes the weekly numbers are read from, a batch at a time. One failed
+/// batch fails the call, so a short answer is never taken for the whole window.
+pub fn fetch_stats(found: &[Found]) -> Result<Vec<Value>, String> {
+    let ids = unique_ids(found);
+    let batches: Vec<&[&str]> = ids.chunks(DETAIL_BATCH).collect();
+    let fetched = parallel_map(&batches, DETAIL_WORKERS, |batch| {
+        let query = nodes_query_for(batch, STATS_FIELDS)?;
+        let data = graphql::<Value>(&["-f", &query])?;
+        Ok::<Vec<Value>, String>(
+            data["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|n| n.is_object())
+                .cloned()
+                .collect(),
+        )
+    });
+    let mut nodes = Vec::with_capacity(ids.len());
+    for batch in fetched {
+        nodes.extend(batch??);
+    }
+    Ok(nodes)
+}
+
 fn searchable_in_org(org: &str, login: &str) -> Result<bool, String> {
     let q = format!("q=org:{org} is:pr author:{login}");
     match gh(&[

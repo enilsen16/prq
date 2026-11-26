@@ -76,7 +76,7 @@ impl Pr {
         self.additions + self.deletions
     }
 
-    fn authored_by(&self, me: &str) -> bool {
+    pub fn authored_by(&self, me: &str) -> bool {
         is_viewer(&self.author_id, &self.author, me)
     }
 
