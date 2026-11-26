@@ -23,6 +23,7 @@ baseRefName headRefName labels(first:20){nodes{name}} \
 comments(last:30){nodes{createdAt author{login}}} \
 reviewRequests(first:20){nodes{requestedReviewer{__typename ... on Team{slug} ... on User{login}}}} author{login} repository{name} \
 headRef{target{... on Commit{committedDate statusCheckRollup{state}}}} \
+viewerLatestReview{state submittedAt author{login __typename} commit{oid}} \
 latestReviews(first:30){nodes{state submittedAt author{login __typename} commit{oid}}} \
 opinions: reviews(last:40, states:[APPROVED,CHANGES_REQUESTED,DISMISSED]){nodes{state author{login __typename} commit{oid}}} \
 reviewThreads(first:100){nodes{isResolved}}";
@@ -147,7 +148,20 @@ struct Node {
     repository: Repo,
     head_ref: Option<HeadRef>,
     latest_reviews: Nodes<ReviewNode>,
+    viewer_latest_review: Option<ReviewNode>,
     review_threads: Nodes<Thread>,
+}
+
+fn review_of(r: ReviewNode) -> Review {
+    let author = r.author.unwrap_or_default();
+    Review {
+        bot: author.kind == "Bot",
+        author: author.login,
+        state: r.state,
+        commit: r.commit.unwrap_or_default().oid,
+        submitted_at: r.submitted_at.unwrap_or_default(),
+        ..Review::default()
+    }
 }
 
 fn requested(requests: &Nodes<RequestNode>, kind: &str) -> Vec<String> {
@@ -188,6 +202,18 @@ impl Node {
             .collect();
         standing.retain(|r| r.state == "CHANGES_REQUESTED");
         let head = self.head_ref.unwrap_or_default().target;
+        let mut reviews: Vec<Review> = self
+            .latest_reviews
+            .nodes
+            .into_iter()
+            .map(review_of)
+            .collect();
+        // `latestReviews` can leave out the viewer's own comment review, so the viewer's latest is read apart.
+        if let Some(mine) = self.viewer_latest_review.filter(|r| r.state != "PENDING") {
+            let mine = review_of(mine);
+            reviews.retain(|r| r.author != mine.author);
+            reviews.push(mine);
+        }
         Pr {
             forge: Forge::Github,
             head_committed_at: head.committed_date,
@@ -234,22 +260,7 @@ impl Node {
                 .iter()
                 .filter(|t| !t.is_resolved)
                 .count(),
-            reviews: self
-                .latest_reviews
-                .nodes
-                .into_iter()
-                .map(|r| {
-                    let author = r.author.unwrap_or_default();
-                    Review {
-                        bot: author.kind == "Bot",
-                        author: author.login,
-                        state: r.state,
-                        commit: r.commit.unwrap_or_default().oid,
-                        submitted_at: r.submitted_at.unwrap_or_default(),
-                        ..Review::default()
-                    }
-                })
-                .collect(),
+            reviews,
             created: self.created_at,
             changed_files: self.changed_files,
             ..Pr::default()
@@ -782,6 +793,39 @@ mod fetch_tests {
             .unwrap()
             .into_pr();
         assert!(gone.ci.is_empty() && gone.head_committed_at.is_empty());
+    }
+
+    #[test]
+    fn the_viewers_own_review_is_kept_when_latest_reviews_leaves_it_out() {
+        let node: Node = serde_json::from_str(
+            r#"{"number":4,"latestReviews":{"nodes":[
+                  {"state":"APPROVED","author":{"login":"ana","__typename":"User"},"commit":{"oid":"h"}}]},
+                "viewerLatestReview":{"state":"COMMENTED","submittedAt":"2026-11-20T20:44:03Z",
+                  "author":{"login":"me","__typename":"User"},"commit":{"oid":"old"}}}"#,
+        )
+        .unwrap();
+        let reviews = node.into_pr().reviews;
+        let who: Vec<_> = reviews.iter().map(|r| r.author.as_str()).collect();
+        assert_eq!(who, ["ana", "me"]);
+        assert_eq!(reviews[1].commit, "old");
+        assert_eq!(reviews[1].submitted_at, "2026-11-20T20:44:03Z");
+    }
+
+    #[test]
+    fn the_viewers_latest_replaces_their_older_entry_and_a_draft_is_ignored() {
+        let both = |state: &str, oid: &str| {
+            serde_json::from_str::<Node>(&format!(
+                r#"{{"latestReviews":{{"nodes":[{{"state":"COMMENTED","author":{{"login":"me"}},"commit":{{"oid":"older"}}}}]}},
+                    "viewerLatestReview":{{"state":"{state}","author":{{"login":"me"}},"commit":{{"oid":"{oid}"}}}}}}"#
+            ))
+            .unwrap()
+            .into_pr()
+            .reviews
+        };
+        let replaced = both("APPROVED", "newer");
+        assert_eq!((replaced.len(), replaced[0].commit.as_str()), (1, "newer"));
+        let draft = both("PENDING", "draft");
+        assert_eq!((draft.len(), draft[0].commit.as_str()), (1, "older"));
     }
 
     #[test]
