@@ -11,6 +11,13 @@ rust = "stable"
 #   PRQ_BITBUCKET_REPOS = "workspace/repo,workspace/other"
 #   PRQ_BITBUCKET_TEAM = "account-id-1,account-id-2"
 
+# Facts other tools can read from list items, all optional:
+#   PRQ_REVIEW_STATE = "/path/to/notes/for/prs/you/review"   one <repo>-<number>.json per PR
+#   PRQ_AUTHOR_STATE = "/path/to/notes/for/prs/you/wrote"
+#   PRQ_ROUND_CAP = "3"            reviews after which a moved head is skipped, 0 for no cap
+#   PRQ_SETTLE_MINUTES = "20"      quiet time for a head that has no checks
+#   PRQ_BOT_PATTERN = "-bot$|^review-"   logins treated as bots, next to GitHub Apps
+
 [tasks.test]
 description = "Run the unit tests"
 run = "cargo test"

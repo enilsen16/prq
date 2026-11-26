@@ -849,4 +849,58 @@ mod tests {
         }];
         assert_eq!(stacked(vec![p])[0].waiting_hours, Some(1));
     }
+
+    /// Other tools parse this output, so every name the queue rules add is pinned here.
+    #[test]
+    fn the_stack_notes_and_review_request_fields_keep_their_names() {
+        let mut low = mine(1, "a", "main");
+        low.notes = crate::notes::Notes::parse(
+            r#"{"claimedAt":"2026-11-20T10:00:00Z","lastNudge":"2026-11-20T11:00:00Z",
+                "lastNudgeSha":"h0","history":[{"posted":true}]}"#,
+        )
+        .unwrap();
+        low.requested_users = vec!["ana".into()];
+        low.requested_teams = vec!["core".into()];
+        let mut high = mine(2, "b", "a");
+        high.reviews = vec![crate::classify::Review {
+            author: "ana".into(),
+            state: "COMMENTED".into(),
+            commit: "h".into(),
+            submitted_at: "2026-11-20T12:00:00Z".into(),
+            ..Default::default()
+        }];
+        let items = stacked(vec![low, high]);
+        let v: Vec<serde_json::Value> = items
+            .iter()
+            .map(|i| serde_json::to_value(i).unwrap())
+            .collect();
+        let has = |v: &serde_json::Value, keys: &[&str]| {
+            keys.iter().all(|k| v.get(*k).is_some_and(|x| !x.is_null()))
+        };
+        assert!(has(
+            &v[0],
+            &[
+                "branch",
+                "base",
+                "stackBottom",
+                "rounds",
+                "claimedAt",
+                "lastNudge",
+                "lastNudgeSha",
+                "requestedUsers",
+                "requestedTeams",
+                "nudgeDue",
+                "waitingHours",
+                "settled",
+                "headCommittedAt"
+            ]
+        ));
+        assert!(
+            v[0].get("stackBelow").is_none(),
+            "the bottom has nothing below it"
+        );
+        assert_eq!(v[1]["stackBelow"], 1);
+        assert_eq!(v[1]["stackBottom"], 1);
+        assert_eq!(v[1]["reviews"][0]["submittedAt"], "2026-11-20T12:00:00Z");
+    }
 }
