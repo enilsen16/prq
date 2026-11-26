@@ -480,13 +480,43 @@ fn approve(owner: &str, repo: &str, item: &Item, yes: bool) -> Result<(), String
     Ok(())
 }
 
-fn pr_diff_text(owner: &str, repo: &str, number: u64) -> Result<String, String> {
-    let slug = format!("{owner}/{repo}");
-    gh(&["pr", "diff", &number.to_string(), "--repo", &slug])
+/// What fetching one pull request diff gave.
+pub enum DiffFetch {
+    Text(String),
+    /// GitHub refused to send it. The message is kept for the log.
+    TooLarge(String),
+    Failed(String),
 }
 
-fn pr_diff(owner: &str, repo: &str, number: u64) -> Result<Vec<diff::FileDiff>, String> {
-    Ok(diff::parse(&pr_diff_text(owner, repo, number)?))
+impl DiffFetch {
+    /// Sorts a `gh pr diff` result. GitHub refuses diffs past its own size limit.
+    fn from_gh(r: Result<String, String>) -> DiffFetch {
+        match r {
+            Ok(text) => DiffFetch::Text(text),
+            Err(e) if e.contains("too_large") || e.contains("exceeded the maximum") => {
+                DiffFetch::TooLarge(e)
+            }
+            Err(e) => DiffFetch::Failed(e),
+        }
+    }
+
+    fn files(self) -> Result<Vec<diff::FileDiff>, String> {
+        match self {
+            DiffFetch::Text(text) => Ok(diff::parse(&text)),
+            DiffFetch::TooLarge(e) | DiffFetch::Failed(e) => Err(e),
+        }
+    }
+}
+
+fn fetch_diff(owner: &str, repo: &str, number: u64) -> DiffFetch {
+    let slug = format!("{owner}/{repo}");
+    DiffFetch::from_gh(gh(&["pr", "diff", &number.to_string(), "--repo", &slug]))
+}
+
+/// The HTTP status `gh` names in an error, such as 422 in "Validation Failed (HTTP 422)".
+fn http_status(err: &str) -> Option<u16> {
+    let (_, rest) = err.split_once("HTTP ")?;
+    rest.get(..3)?.parse().ok()
 }
 
 /// Finds the watch rules: an explicit path, then a local file, then the user's
@@ -565,7 +595,7 @@ fn searchable_in_org(org: &str, login: &str) -> Result<bool, String> {
     ]) {
         Ok(_) => Ok(true),
         // The query is well formed, so a validation failure here means GitHub refused the author.
-        Err(e) if e.contains("cannot be searched") || e.contains("HTTP 422") => Ok(false),
+        Err(e) if e.contains("cannot be searched") || http_status(&e) == Some(422) => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -596,36 +626,45 @@ fn search_author(
 }
 
 /// Fetches the diffs a few at a time, because one `gh` call per PR is slow in series.
+/// A diff GitHub refuses as too large skips that PR and names it in the warnings.
 fn watch_prs(
     org: &str,
     prs: Vec<Pr>,
     rules: &watch::Rules,
     all: bool,
 ) -> Result<WatchList, String> {
-    let results = parallel::parallel_map(&prs, 8, |pr| {
-        let files = pr_diff(org, &pr.repo, pr.number)?;
-        Ok(Watched {
-            repo: pr.repo.clone(),
-            number: pr.number,
-            title: pr.title.clone(),
-            author: pr.author.clone(),
-            url: pr.url.clone(),
-            additions: pr.additions,
-            deletions: pr.deletions,
-            topics: rules.hits(&files),
-        })
-    });
+    let results = parallel::parallel_map(&prs, 8, |pr| fetch_diff(org, &pr.repo, pr.number));
     let mut items = Vec::new();
-    for r in results {
-        let w = r.and_then(|w| w)?;
-        if all || !w.topics.is_empty() {
-            items.push(w);
+    let mut warnings = Vec::new();
+    for (pr, r) in prs.iter().zip(results) {
+        let files = match r? {
+            DiffFetch::TooLarge(_) => {
+                warnings.push(format!(
+                    "skipped {}: GitHub refused its diff as too large",
+                    pr.url
+                ));
+                continue;
+            }
+            fetched => fetched.files()?,
+        };
+        let topics = rules.hits(&files);
+        if all || !topics.is_empty() {
+            items.push(Watched {
+                repo: pr.repo.clone(),
+                number: pr.number,
+                title: pr.title.clone(),
+                author: pr.author.clone(),
+                url: pr.url.clone(),
+                additions: pr.additions,
+                deletions: pr.deletions,
+                topics,
+            });
         }
     }
     Ok(WatchList {
         checked: prs.len(),
         items,
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -718,7 +757,7 @@ fn shadow_batch(
         let ready = not_ready.is_empty();
         let full = shadow::full_repo(pr);
         let (owner, name) = full.split_once('/').unwrap_or(("", &pr.repo));
-        let raw = ready.then(|| pr_diff_text(owner, name, pr.number));
+        let raw = ready.then(|| fetch_diff(owner, name, pr.number));
         let line = match shadow::evaluate(pr, not_ready, raw, rules, &ask, source) {
             Ok(line) => line,
             Err(e) => {
@@ -1026,7 +1065,11 @@ fn run() -> Result<(), String> {
         let (owner, repo, number) = parse_ref(&r, &org)?;
         let rules = load_rules(watch_file)?;
         let pr = fetch_one(&owner, &repo, number)?;
-        let facts = describe::describe(&pr.title, &pr_diff(&owner, &repo, number)?, &rules);
+        let facts = describe::describe(
+            &pr.title,
+            &fetch_diff(&owner, &repo, number).files()?,
+            &rules,
+        );
         println!(
             "{}",
             to_json(&Described {
@@ -1134,6 +1177,7 @@ fn run() -> Result<(), String> {
         };
         let prs = peer_prs(&filters, &mut warnings)?;
         let mut list = watch_prs(&org, prs, &rules, all)?;
+        warnings.append(&mut list.warnings);
         for w in &warnings {
             eprintln!("prq: warning: {w}");
         }
@@ -1191,7 +1235,37 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ref;
+    use super::{http_status, parse_ref, DiffFetch};
+
+    #[test]
+    fn a_diff_fetch_sorts_the_gh_failure_once() {
+        let refused = "gh pr diff: could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)";
+        assert!(matches!(DiffFetch::from_gh(Ok("d".into())), DiffFetch::Text(t) if t == "d"));
+        assert!(
+            matches!(DiffFetch::from_gh(Err(refused.into())), DiffFetch::TooLarge(e) if e == refused)
+        );
+        assert!(matches!(
+            DiffFetch::from_gh(Err("x: too_large".into())),
+            DiffFetch::TooLarge(_)
+        ));
+        assert!(matches!(
+            DiffFetch::from_gh(Err("gh pr diff: HTTP 502".into())),
+            DiffFetch::Failed(_)
+        ));
+        assert!(DiffFetch::from_gh(Err(refused.into())).files().is_err());
+        assert_eq!(DiffFetch::from_gh(Ok(String::new())).files(), Ok(vec![]));
+    }
+
+    #[test]
+    fn reads_the_http_status_from_a_gh_error() {
+        assert_eq!(
+            http_status("gh api: Validation Failed (HTTP 422)"),
+            Some(422)
+        );
+        assert_eq!(http_status("HTTP 406: Sorry, the diff exceeded"), Some(406));
+        assert_eq!(http_status("cannot run gh: not found"), None);
+        assert_eq!(http_status("HTTP 4"), None);
+    }
 
     #[test]
     fn parse_ref_reads_the_three_forms() {

@@ -6,6 +6,7 @@ use crate::diff;
 use crate::judge::{Answers, Asked, Judge};
 use crate::verdict::{decide, rule_reasons, DiffState, Facts, JudgeState, Verdict};
 use crate::watch::Rules;
+use crate::DiffFetch;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -89,14 +90,14 @@ pub fn full_repo(pr: &Pr) -> String {
 pub fn evaluate(
     pr: &Pr,
     not_ready: &[&'static str],
-    raw: Option<Result<String, String>>,
+    raw: Option<DiffFetch>,
     rules: &Rules,
     ask: &dyn Fn(&Judge, &str) -> Result<Asked, String>,
     source: &'static str,
 ) -> Result<LogLine, String> {
     let ready = not_ready.is_empty();
     let text = match &raw {
-        Some(Ok(text)) if ready => Some(text.as_str()),
+        Some(DiffFetch::Text(text)) if ready => Some(text.as_str()),
         _ => None,
     };
     let (topics, diff_state) = match (text, &raw) {
@@ -114,9 +115,7 @@ pub fn evaluate(
             (topics, state)
         }
         // GitHub refuses diffs past its own size limit, which is the same fact as one past ours.
-        (None, Some(Err(e))) if e.contains("too_large") || e.contains("exceeded the maximum") => {
-            (Vec::new(), DiffState::TooLarge)
-        }
+        (None, Some(DiffFetch::TooLarge(_))) => (Vec::new(), DiffState::TooLarge),
         _ => (Vec::new(), DiffState::Unreadable),
     };
     let asked = match (&rules.judge, text) {
@@ -149,7 +148,9 @@ pub fn evaluate(
         JudgeState::Answered(a) => (Some(a), None),
         JudgeState::Failed(e) => (None, Some(e)),
         JudgeState::Off | JudgeState::Skipped => match &raw {
-            Some(Err(e)) if ready => (None, Some(format!("diff: {e}"))),
+            Some(DiffFetch::TooLarge(e) | DiffFetch::Failed(e)) if ready => {
+                (None, Some(format!("diff: {e}")))
+            }
             _ => (None, None),
         },
     };
@@ -304,7 +305,7 @@ new file mode 100644
 
     fn run(
         not_ready: &[&'static str],
-        raw: Option<Result<String, String>>,
+        raw: Option<DiffFetch>,
         rules: &Rules,
         ask: &dyn Fn(&Judge, &str) -> Result<Asked, String>,
     ) -> LogLine {
@@ -313,11 +314,21 @@ new file mode 100644
 
     #[test]
     fn a_clean_diff_the_judge_clears_would_be_approved() {
-        let line = run(&[], Some(Ok(DIFF.into())), &rules(true), &answer(false));
+        let line = run(
+            &[],
+            Some(DiffFetch::Text(DIFF.into())),
+            &rules(true),
+            &answer(false),
+        );
         assert_eq!(line.verdict, Verdict::WouldApprove);
         assert_eq!(line.model.as_deref(), Some("vendor.small"));
         assert_eq!((line.input_tokens, line.output_tokens), (100, 20));
-        let line = run(&[], Some(Ok(DIFF.into())), &rules(true), &answer(true));
+        let line = run(
+            &[],
+            Some(DiffFetch::Text(DIFF.into())),
+            &rules(true),
+            &answer(true),
+        );
         assert_eq!(line.verdict, Verdict::NeedsHuman);
         assert_eq!(line.reasons, vec!["judge:pricing"]);
     }
@@ -330,7 +341,7 @@ new file mode 100644
             answer(false)(j, d)
         };
         let r = rules(true);
-        let line = run(&[], Some(Ok(SCHEMA_DIFF.into())), &r, &ask);
+        let line = run(&[], Some(DiffFetch::Text(SCHEMA_DIFF.into())), &r, &ask);
         assert_eq!(
             (line.verdict, line.topics.clone()),
             (Verdict::NeedsHuman, vec!["schema".to_string()])
@@ -338,7 +349,7 @@ new file mode 100644
         let line = run(&["ci-pending"], None, &r, &ask);
         assert_eq!(line.verdict, Verdict::NotReady);
         let big = format!("{DIFF}{}", "+x\n".repeat(400));
-        let line = run(&[], Some(Ok(big)), &r, &ask);
+        let line = run(&[], Some(DiffFetch::Text(big)), &r, &ask);
         assert_eq!(line.reasons, vec!["diff-too-large"]);
         assert_eq!(calls.get(), 0);
         assert!(line.model.is_none());
@@ -346,18 +357,28 @@ new file mode 100644
 
     #[test]
     fn a_missing_judge_or_diff_needs_a_human() {
-        let line = run(&[], Some(Ok(DIFF.into())), &rules(false), &answer(false));
+        let line = run(
+            &[],
+            Some(DiffFetch::Text(DIFF.into())),
+            &rules(false),
+            &answer(false),
+        );
         assert_eq!(line.reasons, vec!["judge-off"]);
         let line = run(
             &[],
-            Some(Err("too big".into())),
+            Some(DiffFetch::Failed("too big".into())),
             &rules(true),
             &answer(false),
         );
         assert_eq!(line.reasons, vec!["diff-unreadable"]);
         assert_eq!(line.judge_error.as_deref(), Some("diff: too big"));
         let refused = "HTTP 406: the diff exceeded the maximum number of lines".to_string();
-        let line = run(&[], Some(Err(refused)), &rules(true), &answer(false));
+        let line = run(
+            &[],
+            Some(DiffFetch::TooLarge(refused)),
+            &rules(true),
+            &answer(false),
+        );
         assert_eq!(line.reasons, vec!["diff-too-large"]);
     }
 
@@ -367,7 +388,7 @@ new file mode 100644
         let r = evaluate(
             &pr(),
             &[],
-            Some(Ok(DIFF.into())),
+            Some(DiffFetch::Text(DIFF.into())),
             &rules(true),
             &refuse,
             "run",
@@ -377,7 +398,12 @@ new file mode 100644
 
     #[test]
     fn the_log_line_keeps_its_field_names() {
-        let line = run(&[], Some(Ok(DIFF.into())), &rules(true), &answer(false));
+        let line = run(
+            &[],
+            Some(DiffFetch::Text(DIFF.into())),
+            &rules(true),
+            &answer(false),
+        );
         let v = serde_json::to_value(&line).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
@@ -411,7 +437,12 @@ new file mode 100644
 
     #[test]
     fn already_judged_at_this_head_is_skipped() {
-        let line = run(&[], Some(Ok(DIFF.into())), &rules(true), &answer(false));
+        let line = run(
+            &[],
+            Some(DiffFetch::Text(DIFF.into())),
+            &rules(true),
+            &answer(false),
+        );
         let log = format!("{}\nnot json\n", serde_json::to_string(&line).unwrap());
         let s = seen(&read_log(&log));
         let mut p = pr();
@@ -435,7 +466,7 @@ new file mode 100644
         let mut s = Summary::default();
         s.add(&run(
             &[],
-            Some(Ok(DIFF.into())),
+            Some(DiffFetch::Text(DIFF.into())),
             &rules(true),
             &answer(true),
         ));
