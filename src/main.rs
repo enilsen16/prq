@@ -86,6 +86,9 @@ flags
                        A named PR is never capped, and shows item.requested
   --large N            item.large marks a first review of more than N changed lines, default 1500
   --claim-hours N      a claim in the notes older than this is abandoned, default 3
+  --nudge-hours N      a PR of yours must wait this long on reviewers before item.nudgeDue, default 0
+  --bot-pattern RE     reviewers whose login matches RE count as bots, next to GitHub Apps,
+                       so their reviews do not move a PR toward approval (env PRQ_BOT_PATTERN)
   --turn a,b           keep only these turns
   --waiting-on WHO     keep only viewer, reviewer or author
   --table              print a table for a person instead of JSON
@@ -132,6 +135,15 @@ output
     item.mergeState  GitHub's verdict (CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE). Only `prq pr` returns it:
                    it is slow to compute, so `list` and `next` leave it out
   item.lastReviewedSha, item.compare   set on re-review: review only that diff
+  item.stackBelow  the number of your open PR this one is stacked on (its base is that PR's branch)
+  item.stackBottom the lowest PR of the stack, on every PR in a stack of two or more
+  item.waitingHours, item.nudgeTo, item.nudgeDue   on your own PRs. nudgeDue: waiting on a
+                   human, checks green, someone has something new to read, and the last
+                   nudge in the notes is a day old or a person reviewed after it
+  item.queue       other people's open PRs: new | updated, or why it is skipped: wip | claimed |
+                   seen | settling | capped. item.rank orders the new and updated ones,
+                   item.large and item.requested are set only when true
+  item.rounds, item.claimedAt, item.lastNudge, item.lastNudgeSha   from the notes, when set
   item.settled     true once the head's checks have finished. A head with no checks at all
                    settles after --settle-minutes. Pending checks never settle
   item.headCommittedAt   when the head commit was made (GitHub)
@@ -417,9 +429,17 @@ fn github_viewer() -> Result<String, String> {
 }
 
 /// Attaches the local notes to a GitHub pull request. Notes are keyed by GitHub repository name.
-fn noted(mut pr: Pr, dirs: &notes::Dirs, warnings: &mut Vec<String>) -> Pr {
+fn noted(
+    mut pr: Pr,
+    dirs: &notes::Dirs,
+    settings: &facts::Settings,
+    warnings: &mut Vec<String>,
+) -> Pr {
     if pr.forge == Forge::Github {
         pr.notes = dirs.load(&pr.repo, pr.number, warnings);
+        if let Some(bots) = &settings.bots {
+            pr.mark_bots(bots);
+        }
     }
     pr
 }
@@ -463,6 +483,9 @@ fn run() -> Result<(), String> {
     let mut sub = None::<String>;
     let mut settings = facts::Settings::default();
     let mut named = Vec::<String>::new();
+    let mut bot_pattern = std::env::var("PRQ_BOT_PATTERN")
+        .ok()
+        .filter(|v| !v.is_empty());
     let mut dirs = notes::Dirs {
         review: std::env::var("PRQ_REVIEW_STATE")
             .ok()
@@ -525,6 +548,13 @@ fn run() -> Result<(), String> {
                 let v = args.next().ok_or("--claim-hours needs a number")?;
                 settings.claim_hours = facts::Settings::number("--claim-hours", &v)?;
             }
+            "--nudge-hours" => {
+                let v = args.next().ok_or("--nudge-hours needs a number")?;
+                settings.nudge_hours = facts::Settings::number("--nudge-hours", &v)? as u64;
+            }
+            "--bot-pattern" => {
+                bot_pattern = Some(args.next().ok_or("--bot-pattern needs a regex")?)
+            }
             "--named" => {
                 let v = args.next().ok_or("--named needs PR references")?;
                 named = v.split(',').map(|r| r.trim().to_string()).collect();
@@ -560,6 +590,14 @@ fn run() -> Result<(), String> {
             }
             other => return Err(format!("unknown argument {other} (see prq --help)")),
         }
+    }
+    if let Some(p) = &bot_pattern {
+        settings.bots = Some(
+            regex::RegexBuilder::new(p)
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| format!("--bot-pattern is not a regex: {e}"))?,
+        );
     }
     for r in named.iter().filter(|r| !r.is_empty()) {
         let (o, name, n) = parse_ref(r, &org)?;
@@ -643,7 +681,12 @@ fn run() -> Result<(), String> {
         }
         let me = github_viewer()?;
         let (owner, repo, number) = parse_ref(&r, &org)?;
-        let pr = noted(fetch_one(&owner, &repo, number)?, &dirs, &mut Vec::new());
+        let pr = noted(
+            fetch_one(&owner, &repo, number)?,
+            &dirs,
+            &settings,
+            &mut Vec::new(),
+        );
         let item = finish(classify(pr, &me), &settings, &me);
         if cmd == "approve" {
             return approve(&owner, &repo, &item, yes);
@@ -793,7 +836,7 @@ fn run() -> Result<(), String> {
         let mut found = found;
         let items = fetch_prs(&ids)?
             .into_iter()
-            .map(|p| noted(p, &dirs, &mut found))
+            .map(|p| noted(p, &dirs, &settings, &mut found))
             .map(|p| classify(p, &me))
             .collect();
         Ok((items, found))

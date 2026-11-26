@@ -1,6 +1,8 @@
 //! Facts about each item that need the clock, settings or local notes, added after `classify`.
 
-use crate::classify::{ci_finished, ci_red, last_review, Forge, Item, Pr};
+use crate::classify::{
+    ci_finished, ci_red, human_reviews, last_reply, last_review, Forge, Item, Pr, Turn,
+};
 use crate::github::parse_ref;
 use crate::time;
 use regex::Regex;
@@ -20,6 +22,10 @@ pub struct Settings {
     pub claim_hours: i64,
     /// PRs named by the caller, as `owner/repo#number`. Naming a PR lifts the round cap.
     pub named: HashSet<String>,
+    /// A PR must have waited on its reviewers this many hours before a nudge is due.
+    pub nudge_hours: u64,
+    /// Reviewers whose login matches are bots, next to GitHub Apps.
+    pub bots: Option<Regex>,
 }
 
 impl Settings {
@@ -41,6 +47,8 @@ impl Default for Settings {
             large: 1500,
             claim_hours: 3,
             named: HashSet::new(),
+            nudge_hours: 0,
+            bots: None,
         }
     }
 }
@@ -155,6 +163,154 @@ fn key(url: &str) -> Option<String> {
         .map(|(o, r, n)| format!("{o}/{r}#{n}"))
 }
 
+/// Reviewers get one reminder per round, so a nudge waits a day or for a human review after it.
+const NUDGE_REPEAT_SECS: i64 = 24 * 3600;
+
+pub struct NudgeFacts<'a> {
+    pub turn: Turn,
+    pub reason_code: &'a str,
+    pub ci: &'a str,
+    pub waiting_hours: u64,
+    pub min_hours: u64,
+    pub nudge_to: usize,
+    pub requested_teams: usize,
+    pub head: &'a str,
+    pub last_nudge: Option<&'a str>,
+    pub last_nudge_sha: Option<&'a str>,
+    /// When a person other than the viewer last reviewed.
+    pub last_human_review: Option<i64>,
+    pub now: i64,
+}
+
+/// A reminder is due when the PR waits on a human, its checks passed, someone has
+/// something new to read, and the last reminder is a day old or a person has reviewed
+/// since it and the head moved.
+pub fn nudge_due(f: &NudgeFacts) -> bool {
+    let waits = matches!(f.turn, Turn::WaitReview | Turn::WaitApproval);
+    let first_review = f.turn == Turn::WaitReview && f.reason_code == "no-review";
+    let something_new =
+        first_review || f.nudge_to > 0 || f.requested_teams > 0 || f.turn == Turn::WaitApproval;
+    let quiet = match f.last_nudge.and_then(time::epoch) {
+        None => true,
+        Some(t) => {
+            let moved = f.last_nudge_sha != Some(f.head);
+            f.now - t >= NUDGE_REPEAT_SECS || (moved && f.last_human_review.is_some_and(|r| r > t))
+        }
+    };
+    waits && f.ci == "SUCCESS" && f.waiting_hours >= f.min_hours && something_new && quiet
+}
+
+/// The index of the item each item sits on: same repo, same author, and its base is that item's branch.
+fn parents(items: &[Item]) -> Vec<Option<usize>> {
+    items
+        .iter()
+        .map(|i| {
+            if i.pr.base.is_empty() {
+                return None;
+            }
+            items.iter().position(|o| {
+                o.pr.forge == i.pr.forge
+                    && o.pr.repo == i.pr.repo
+                    && o.pr.author == i.pr.author
+                    && o.pr.branch == i.pr.base
+                    && o.pr.number != i.pr.number
+            })
+        })
+        .collect()
+}
+
+/// The chain of items under `i`, nearest first. It stops at a loop.
+fn below(parent: &[Option<usize>], i: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut at = i;
+    while let Some(p) = parent[at] {
+        if p == i || out.contains(&p) {
+            break;
+        }
+        out.push(p);
+        at = p;
+    }
+    out
+}
+
+fn apply_stacks(items: &mut [Item]) {
+    let parent = parents(items);
+    for i in 0..items.len() {
+        let chain = below(&parent, i);
+        let has_child = parent.contains(&Some(i));
+        if chain.is_empty() && !has_child {
+            continue;
+        }
+        let bottom = chain.last().copied().unwrap_or(i);
+        items[i].stack_below = parent[i].map(|p| items[p].pr.number);
+        items[i].stack_bottom = Some(items[bottom].pr.number);
+    }
+}
+
+/// Sets the waiting time, who to nudge and whether a nudge is due on one of the viewer's own PRs.
+fn nudge_facts(item: &mut Item, settings: &Settings, me: &str, now: i64) {
+    let pr = &item.pr;
+    let humans: Vec<_> = human_reviews(pr, me).collect();
+    let fresh: HashSet<&str> = humans
+        .iter()
+        .filter(|r| r.commit == pr.head)
+        .map(|r| r.author.as_str())
+        .collect();
+    let mut to: Vec<String> = Vec::new();
+    for who in pr
+        .requested_users
+        .iter()
+        .chain(humans.iter().map(|r| &r.author))
+    {
+        if !fresh.contains(who.as_str()) && !to.contains(who) {
+            to.push(who.clone());
+        }
+    }
+    let since = [
+        time::epoch(&pr.created),
+        time::epoch(&pr.head_committed_at),
+        last_reply(pr, me),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let hours = since.map_or(0, |t| ((now - t).max(0) / 3600) as u64);
+    let on_reviewers = matches!(item.turn, Turn::WaitReview | Turn::WaitApproval);
+    item.waiting_hours = on_reviewers.then_some(hours);
+    item.nudge_due = Some(nudge_due(&NudgeFacts {
+        turn: item.turn,
+        reason_code: item.reason_code,
+        ci: &pr.ci,
+        waiting_hours: hours,
+        min_hours: settings.nudge_hours,
+        nudge_to: to.len(),
+        requested_teams: pr.requested_teams.len(),
+        head: &pr.head,
+        last_nudge: pr.notes.last_nudge.as_deref(),
+        last_nudge_sha: pr.notes.last_nudge_sha.as_deref(),
+        last_human_review: humans
+            .iter()
+            .filter_map(|r| time::epoch(&r.submitted_at))
+            .max(),
+        now,
+    }));
+    item.nudge_to = to;
+}
+
+/// A layer is nudged only when nothing below it waits on its author: the bottom has to move first.
+fn gate_nudges_by_stack(items: &mut [Item]) {
+    let parent = parents(items);
+    for i in 0..items.len() {
+        if items[i].nudge_due == Some(true)
+            && below(&parent, i)
+                .iter()
+                .any(|&b| items[b].turn == Turn::Fix)
+        {
+            items[i].nudge_due = Some(false);
+        }
+    }
+}
+
 /// Adds the facts that need the clock, the settings or the viewer's identity.
 pub fn apply(items: &mut [Item], settings: &Settings, me: &str, now: i64) {
     for item in items.iter_mut() {
@@ -164,6 +320,9 @@ pub fn apply(items: &mut [Item], settings: &Settings, me: &str, now: i64) {
             now,
             settings.settle_minutes,
         );
+        if item.pr.forge == Forge::Github && !item.pr.draft && item.pr.authored_by(me) {
+            nudge_facts(item, settings, me, now);
+        }
         let reviewable =
             item.pr.forge == Forge::Github && !item.pr.draft && !item.pr.authored_by(me);
         if !reviewable {
@@ -183,6 +342,8 @@ pub fn apply(items: &mut [Item], settings: &Settings, me: &str, now: i64) {
         item.queue = Some(queue);
         item.large = queue == Queue::New && pr.size() > settings.large;
     }
+    apply_stacks(items);
+    gate_nudges_by_stack(items);
     let mut order: Vec<usize> = (0..items.len())
         .filter(|&i| items[i].queue.is_some_and(Queue::to_review))
         .collect();
@@ -467,5 +628,225 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(q).unwrap(), name);
         }
+    }
+
+    fn due() -> NudgeFacts<'static> {
+        NudgeFacts {
+            turn: Turn::WaitReview,
+            reason_code: "no-review",
+            ci: "SUCCESS",
+            waiting_hours: 5,
+            min_hours: 0,
+            nudge_to: 0,
+            requested_teams: 0,
+            head: "h2",
+            last_nudge: None,
+            last_nudge_sha: None,
+            last_human_review: None,
+            now: NOW,
+        }
+    }
+
+    #[test]
+    fn a_pr_with_no_review_and_green_checks_is_due_a_nudge() {
+        assert!(nudge_due(&due()));
+    }
+
+    #[test]
+    fn no_nudge_while_checks_are_not_green_or_the_wait_is_short() {
+        for ci in ["PENDING", "FAILURE", ""] {
+            assert!(!nudge_due(&NudgeFacts { ci, ..due() }), "{ci}");
+        }
+        let f = NudgeFacts {
+            waiting_hours: 3,
+            min_hours: 4,
+            ..due()
+        };
+        assert!(!nudge_due(&f));
+    }
+
+    #[test]
+    fn no_nudge_when_it_is_the_viewers_turn_or_a_reviewer_has_seen_everything() {
+        let mine = NudgeFacts {
+            turn: Turn::Fix,
+            ..due()
+        };
+        assert!(!nudge_due(&mine));
+        // A re-review wait with nobody who has something new to read has nobody to ask.
+        let seen = NudgeFacts {
+            reason_code: "head-moved",
+            ..due()
+        };
+        assert!(!nudge_due(&seen));
+        assert!(nudge_due(&NudgeFacts {
+            nudge_to: 1,
+            ..seen
+        }));
+    }
+
+    #[test]
+    fn a_pr_that_waits_only_on_an_approve_click_is_due() {
+        let f = NudgeFacts {
+            turn: Turn::WaitApproval,
+            reason_code: "reviewed-at-head",
+            ..due()
+        };
+        assert!(nudge_due(&f));
+    }
+
+    #[test]
+    fn after_a_nudge_wait_a_day_or_a_review_after_it_on_a_moved_head() {
+        let (two_hours, day_old) = (ago(120), ago(25 * 60));
+        let base = NudgeFacts {
+            last_nudge: Some(&two_hours),
+            last_nudge_sha: Some("h1"),
+            ..due()
+        };
+        assert!(!nudge_due(&base));
+        let day = NudgeFacts {
+            last_nudge: Some(&day_old),
+            ..due()
+        };
+        assert!(nudge_due(&day));
+        let reviewed_after = NudgeFacts {
+            last_human_review: Some(NOW - 3600),
+            ..base
+        };
+        assert!(nudge_due(&reviewed_after));
+        // The same review without new work since the nudge does not reopen it.
+        let same_head = NudgeFacts {
+            last_nudge_sha: Some("h2"),
+            ..reviewed_after
+        };
+        assert!(!nudge_due(&same_head));
+    }
+
+    fn mine(number: u64, branch: &str, base: &str) -> Pr {
+        Pr {
+            repo: "app".into(),
+            number,
+            author: "me".into(),
+            branch: branch.into(),
+            base: base.into(),
+            head: "h".into(),
+            ci: "SUCCESS".into(),
+            mergeable: "MERGEABLE".into(),
+            head_committed_at: ago(600),
+            created: ago(600),
+            ..Pr::default()
+        }
+    }
+
+    fn stacked(prs: Vec<Pr>) -> Vec<Item> {
+        let mut items: Vec<Item> = prs
+            .into_iter()
+            .map(|p| crate::classify::classify(p, "me"))
+            .collect();
+        apply(&mut items, &Settings::default(), "me", NOW);
+        items
+    }
+
+    #[test]
+    fn a_pr_whose_base_is_another_open_prs_branch_sits_above_it() {
+        let items = stacked(vec![
+            mine(3, "c", "b"),
+            mine(1, "a", "main"),
+            mine(2, "b", "a"),
+            mine(9, "z", "main"),
+        ]);
+        let get = |n: u64| items.iter().find(|i| i.pr.number == n).unwrap();
+        assert_eq!((get(1).stack_below, get(1).stack_bottom), (None, Some(1)));
+        assert_eq!(
+            (get(2).stack_below, get(2).stack_bottom),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            (get(3).stack_below, get(3).stack_bottom),
+            (Some(2), Some(1))
+        );
+        assert_eq!((get(9).stack_below, get(9).stack_bottom), (None, None));
+    }
+
+    #[test]
+    fn a_base_that_is_a_different_authors_or_repos_branch_is_not_a_stack() {
+        let mut other_author = mine(1, "a", "main");
+        other_author.author = "ben".into();
+        let mut other_repo = mine(3, "q", "a");
+        other_repo.repo = "lib".into();
+        let items = stacked(vec![other_author, mine(2, "b", "a"), other_repo]);
+        assert!(items.iter().all(|i| i.stack_bottom.is_none()));
+    }
+
+    #[test]
+    fn two_prs_that_name_each_other_do_not_loop() {
+        let items = stacked(vec![mine(1, "a", "b"), mine(2, "b", "a")]);
+        assert!(items.iter().all(|i| i.stack_bottom.is_some()));
+    }
+
+    #[test]
+    fn a_layer_is_not_nudged_while_a_layer_below_waits_on_its_author() {
+        let mut low = mine(1, "a", "main");
+        low.ci = "FAILURE".into();
+        let items = stacked(vec![low, mine(2, "b", "a")]);
+        assert_eq!(items[0].turn, Turn::Fix);
+        assert_eq!(items[1].turn, Turn::WaitReview);
+        assert_eq!(items[1].nudge_due, Some(false));
+        let clear = stacked(vec![mine(1, "a", "main"), mine(2, "b", "a")]);
+        assert_eq!(clear[1].nudge_due, Some(true));
+    }
+
+    #[test]
+    fn nudge_to_names_reviewers_who_have_not_seen_the_head_and_skips_bots() {
+        let review = |who: &str, commit: &str, bot: bool| crate::classify::Review {
+            author: who.into(),
+            commit: commit.into(),
+            state: "COMMENTED".into(),
+            bot,
+            ..Default::default()
+        };
+        let mut p = mine(1, "a", "main");
+        p.reviews = vec![
+            review("ana", "old", false),
+            review("ben", "h", false),
+            review("robo", "old", true),
+        ];
+        p.requested_users = vec!["cy".into(), "ana".into()];
+        let items = stacked(vec![p]);
+        assert_eq!(items[0].nudge_to, vec!["cy", "ana"]);
+        let v = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(v["nudgeDue"], true);
+        assert_eq!(v["nudgeTo"], serde_json::json!(["cy", "ana"]));
+        assert!(v["waitingHours"].is_u64());
+    }
+
+    #[test]
+    fn a_login_matching_the_bot_pattern_does_not_count_as_a_reviewer() {
+        let mut p = mine(1, "a", "main");
+        p.reviews = vec![crate::classify::Review {
+            author: "Review-Helper".into(),
+            commit: "h".into(),
+            state: "COMMENTED".into(),
+            ..Default::default()
+        }];
+        assert_eq!(stacked(vec![p.clone()])[0].turn, Turn::WaitApproval);
+        p.mark_bots(
+            &regex::RegexBuilder::new("helper")
+                .case_insensitive(true)
+                .build()
+                .unwrap(),
+        );
+        assert_eq!(stacked(vec![p])[0].turn, Turn::WaitReview);
+    }
+
+    #[test]
+    fn the_viewers_own_reply_restarts_the_wait() {
+        let mut p = mine(1, "a", "main");
+        p.created = ago(10 * 60);
+        p.head_committed_at = ago(10 * 60);
+        p.comments = vec![crate::classify::Comment {
+            author: "me".into(),
+            at: ago(60),
+        }];
+        assert_eq!(stacked(vec![p])[0].waiting_hours, Some(1));
     }
 }

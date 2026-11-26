@@ -42,6 +42,12 @@ impl Review {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Comment {
+    pub author: String,
+    pub at: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pr {
@@ -60,6 +66,14 @@ pub struct Pr {
     pub branch: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub base: String,
+    /// People and teams whose review is asked for and not yet given.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requested_users: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requested_teams: Vec<String>,
+    /// Recent top-level comments, newest last. Only read by the nudge rule, so not printed.
+    #[serde(skip)]
+    pub comments: Vec<Comment>,
     /// Label names, lower-cased. Only read by the queue rules, so not printed.
     #[serde(skip)]
     pub labels: Vec<String>,
@@ -91,6 +105,13 @@ pub struct Pr {
 }
 
 impl Pr {
+    /// Treats reviewers whose login matches the pattern as bots, next to GitHub Apps.
+    pub fn mark_bots(&mut self, pattern: &regex::Regex) {
+        for r in self.reviews.iter_mut().chain(&mut self.changes_requested) {
+            r.bot = r.bot || pattern.is_match(&r.author);
+        }
+    }
+
     pub fn size(&self) -> u64 {
         self.additions + self.deletions
     }
@@ -114,6 +135,26 @@ impl Pr {
             }
         }
     }
+}
+
+/// Reviews by people other than the viewer and bots: the ones that move a PR toward an approval.
+pub fn human_reviews<'a>(p: &'a Pr, me: &'a str) -> impl Iterator<Item = &'a Review> {
+    p.reviews.iter().filter(move |r| !r.by(me) && !r.bot)
+}
+
+/// The latest time the viewer replied on the PR, by review or by comment.
+pub fn last_reply(p: &Pr, me: &str) -> Option<i64> {
+    let reviews = p
+        .reviews
+        .iter()
+        .filter(|r| r.by(me))
+        .map(|r| r.submitted_at.as_str());
+    let comments = p
+        .comments
+        .iter()
+        .filter(|c| c.author == me)
+        .map(|c| c.at.as_str());
+    reviews.chain(comments).filter_map(time::epoch).max()
 }
 
 /// The head the viewer last reviewed, and when.
@@ -250,6 +291,21 @@ pub struct Item {
     /// The head's checks have finished, so nobody is still pushing or waiting on them.
     /// Set by `facts::apply`, because it needs the clock and the settings.
     pub settled: bool,
+    /// The PR sits on another open PR of the same author: this is that PR's number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack_below: Option<u64>,
+    /// The lowest PR of the stack this one belongs to. Set only on PRs in a stack of two or more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack_bottom: Option<u64>,
+    /// Hours the viewer's PR has waited on reviewers since the ball last passed to them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_hours: Option<u64>,
+    /// Reviewers who have something new to read: asked or past reviewers who have not seen the head.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nudge_to: Vec<String>,
+    /// A reminder to the reviewers is due. Set on the viewer's own PRs that wait on review.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nudge_due: Option<bool>,
     /// Where the PR stands in the viewer's review queue: new, updated, or why it is
     /// skipped (wip, claimed, seen, settling, capped). Set on other people's open PRs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -420,6 +476,11 @@ pub fn classify(pr: Pr, me: &str) -> Item {
         last_reviewed_sha,
         compare,
         settled: false,
+        stack_below: None,
+        stack_bottom: None,
+        waiting_hours: None,
+        nudge_to: Vec::new(),
+        nudge_due: None,
         queue: None,
         rank: None,
         large: false,
@@ -438,7 +499,7 @@ fn classify_mine(pr: &Pr, me: &str) -> Verdict {
         return v;
     }
     // A bot review at head does not move the PR toward an approval, so only teammates count.
-    let mut peers = pr.reviews.iter().filter(|r| !r.by(me) && !r.bot).peekable();
+    let mut peers = human_reviews(pr, me).peekable();
     if peers.peek().is_none() {
         return (Turn::WaitReview, "no-review", "no review yet".into());
     }

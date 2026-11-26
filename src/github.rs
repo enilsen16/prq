@@ -1,6 +1,6 @@
 //! Reads from GitHub through the `gh` command.
 
-use crate::classify::{Forge, Pr, Review};
+use crate::classify::{Comment, Forge, Pr, Review};
 use crate::diff;
 use crate::parallel::parallel_map;
 use crate::report;
@@ -19,7 +19,9 @@ const MERGE_STATE_FIELD: &str = "mergeStateStatus";
 
 const FIELDS: &str =
     "number title url isDraft additions deletions changedFiles createdAt headRefOid reviewDecision mergeable \
-baseRefName headRefName labels(first:20){nodes{name}} author{login} repository{name} \
+baseRefName headRefName labels(first:20){nodes{name}} \
+comments(last:30){nodes{createdAt author{login}}} \
+reviewRequests(first:20){nodes{requestedReviewer{__typename ... on Team{slug} ... on User{login}}}} author{login} repository{name} \
 headRef{target{... on Commit{committedDate statusCheckRollup{state}}}} \
 latestReviews(first:30){nodes{state submittedAt author{login __typename} commit{oid}}} \
 opinions: reviews(last:40, states:[APPROVED,CHANGES_REQUESTED,DISMISSED]){nodes{state author{login __typename} commit{oid}}} \
@@ -86,6 +88,29 @@ struct Thread {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct CommentNode {
+    created_at: String,
+    author: Option<Login>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct RequestNode {
+    requested_reviewer: Option<Requested>,
+}
+
+/// A user or a team: the query fills `login` for users and `slug` for teams.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Requested {
+    #[serde(rename = "__typename")]
+    kind: String,
+    login: String,
+    slug: String,
+}
+
+#[derive(Deserialize, Default)]
 #[serde(default)]
 struct Label {
     name: String,
@@ -112,6 +137,8 @@ struct Node {
     base_ref_name: String,
     head_ref_name: String,
     labels: Nodes<Label>,
+    comments: Nodes<CommentNode>,
+    review_requests: Nodes<RequestNode>,
     review_decision: Option<String>,
     mergeable: String,
     merge_state_status: String,
@@ -121,6 +148,22 @@ struct Node {
     head_ref: Option<HeadRef>,
     latest_reviews: Nodes<ReviewNode>,
     review_threads: Nodes<Thread>,
+}
+
+fn requested(requests: &Nodes<RequestNode>, kind: &str) -> Vec<String> {
+    requests
+        .nodes
+        .iter()
+        .filter_map(|n| n.requested_reviewer.as_ref())
+        .filter(|r| r.kind == kind)
+        .map(|r| {
+            if kind == "Team" {
+                r.slug.clone()
+            } else {
+                r.login.clone()
+            }
+        })
+        .collect()
 }
 
 impl Node {
@@ -150,6 +193,17 @@ impl Node {
             head_committed_at: head.committed_date,
             base: self.base_ref_name,
             branch: self.head_ref_name,
+            comments: self
+                .comments
+                .nodes
+                .into_iter()
+                .map(|c| Comment {
+                    author: c.author.unwrap_or_default().login,
+                    at: c.created_at,
+                })
+                .collect(),
+            requested_users: requested(&self.review_requests, "User"),
+            requested_teams: requested(&self.review_requests, "Team"),
             labels: self
                 .labels
                 .nodes
