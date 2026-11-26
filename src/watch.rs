@@ -1,0 +1,347 @@
+//! Watch rules: which changed files and lines make a pull request worth a look.
+
+use crate::diff::FileDiff;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_CONFIG: &str = include_str!("../watch.example.toml");
+
+/// At most this many pieces of evidence are kept per topic, so output stays small.
+const MAX_EVIDENCE: usize = 5;
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Config {
+    area_depth: usize,
+    test_paths: Vec<String>,
+    generated_paths: Vec<String>,
+    doc_paths: Vec<String>,
+    topic: Vec<TopicConfig>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
+        Config {
+            area_depth: 2,
+            test_paths: list(&[
+                r"(^|/)tests?/",
+                r"(^|/)testing/",
+                r"(^|/)__tests__/",
+                r"(^|/)testdata/",
+                r"_test\.[a-z]+$",
+                r"\.(test|spec)\.[jt]sx?$",
+                r"(^|/)test_[^/]+\.py$",
+            ]),
+            generated_paths: list(&[
+                r"\.pb\.go$",
+                r"\.gen\.[a-z]+$",
+                r"(^|/)(generated|vendor|node_modules)/",
+                r"\.lock$",
+                r"(^|/)(go\.sum|package-lock\.json|pnpm-lock\.yaml)$",
+            ]),
+            doc_paths: list(&[r"\.(mdx?|rst|adoc)$", r"(^|/)docs?/"]),
+            topic: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopicConfig {
+    name: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    added: Vec<String>,
+    #[serde(default)]
+    removed: Vec<String>,
+    #[serde(default)]
+    ignore_tests: bool,
+}
+
+struct Topic {
+    name: String,
+    paths: Vec<Regex>,
+    added: Vec<Regex>,
+    removed: Vec<Regex>,
+    ignore_tests: bool,
+}
+
+pub struct Rules {
+    pub area_depth: usize,
+    tests: Vec<Regex>,
+    generated: Vec<Regex>,
+    docs: Vec<Regex>,
+    topics: Vec<Topic>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Evidence {
+    pub file: String,
+    /// The changed line that matched, with its + or - sign. Absent for a path match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct TopicHit {
+    pub name: String,
+    /// How many files matched. `evidence` may list fewer.
+    pub files: usize,
+    pub evidence: Vec<Evidence>,
+}
+
+fn compile(patterns: &[String], what: &str) -> Result<Vec<Regex>, String> {
+    patterns
+        .iter()
+        .map(|p| Regex::new(p).map_err(|e| format!("bad pattern in {what}: {e}")))
+        .collect()
+}
+
+fn any(patterns: &[Regex], text: &str) -> bool {
+    patterns.iter().any(|p| p.is_match(text))
+}
+
+fn clip(line: &str) -> String {
+    let line = line.trim();
+    if line.chars().count() <= 160 {
+        return line.to_string();
+    }
+    line.chars().take(159).chain(std::iter::once('…')).collect()
+}
+
+impl Rules {
+    pub fn from_toml(text: &str) -> Result<Rules, String> {
+        let config: Config = toml::from_str(text).map_err(|e| format!("bad watch file: {e}"))?;
+        let mut topics = Vec::new();
+        for t in &config.topic {
+            if t.paths.is_empty() && t.added.is_empty() && t.removed.is_empty() {
+                return Err(format!(
+                    "topic {} has no paths, added or removed patterns",
+                    t.name
+                ));
+            }
+            let what = format!("topic {}", t.name);
+            topics.push(Topic {
+                name: t.name.clone(),
+                paths: compile(&t.paths, &what)?,
+                added: compile(&t.added, &what)?,
+                removed: compile(&t.removed, &what)?,
+                ignore_tests: t.ignore_tests,
+            });
+        }
+        Ok(Rules {
+            area_depth: config.area_depth.max(1),
+            tests: compile(&config.test_paths, "test_paths")?,
+            generated: compile(&config.generated_paths, "generated_paths")?,
+            docs: compile(&config.doc_paths, "doc_paths")?,
+            topics,
+        })
+    }
+
+    /// Sorts a path into generated, test, docs or code. Generated wins, so a
+    /// generated file under a test directory does not count as a test.
+    pub fn kind(&self, path: &str) -> &'static str {
+        if any(&self.generated, path) {
+            "generated"
+        } else if any(&self.tests, path) {
+            "test"
+        } else if any(&self.docs, path) {
+            "docs"
+        } else {
+            "code"
+        }
+    }
+
+    pub fn hits(&self, files: &[FileDiff]) -> Vec<TopicHit> {
+        self.topics
+            .iter()
+            .filter_map(|topic| {
+                let evidence: Vec<Evidence> = files
+                    .iter()
+                    .filter_map(|f| self.file_hit(topic, f))
+                    .collect();
+                if evidence.is_empty() {
+                    return None;
+                }
+                Some(TopicHit {
+                    name: topic.name.clone(),
+                    files: evidence.len(),
+                    evidence: evidence.into_iter().take(MAX_EVIDENCE).collect(),
+                })
+            })
+            .collect()
+    }
+
+    fn file_hit(&self, topic: &Topic, file: &FileDiff) -> Option<Evidence> {
+        let kind = self.kind(&file.path);
+        if topic.ignore_tests && kind == "test" {
+            return None;
+        }
+        let renamed_from = file.old_path.as_deref().unwrap_or("");
+        // A rename counts under both names, so moving a file out of a watched path still hits.
+        if !topic.paths.is_empty()
+            && !any(&topic.paths, &file.path)
+            && !any(&topic.paths, renamed_from)
+        {
+            return None;
+        }
+        if topic.added.is_empty() && topic.removed.is_empty() {
+            return Some(Evidence {
+                file: file.path.clone(),
+                line: None,
+            });
+        }
+        if kind == "generated" {
+            return None;
+        }
+        let added = file.added.iter().find(|l| any(&topic.added, l));
+        let removed = file.removed.iter().find(|l| any(&topic.removed, l));
+        if (!topic.added.is_empty() && added.is_none())
+            || (!topic.removed.is_empty() && removed.is_none())
+        {
+            return None;
+        }
+        let line = match (added, removed) {
+            (Some(a), _) => format!("+{}", clip(a)),
+            (None, Some(r)) => format!("-{}", clip(r)),
+            (None, None) => return None,
+        };
+        Some(Evidence {
+            file: file.path.clone(),
+            line: Some(line),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, added: &[&str], removed: &[&str]) -> FileDiff {
+        FileDiff {
+            path: path.into(),
+            status: "modified",
+            added: added.iter().map(|s| s.to_string()).collect(),
+            removed: removed.iter().map(|s| s.to_string()).collect(),
+            ..FileDiff::default()
+        }
+    }
+
+    fn names(hits: &[TopicHit]) -> Vec<&str> {
+        hits.iter().map(|h| h.name.as_str()).collect()
+    }
+
+    #[test]
+    fn the_shipped_defaults_load_and_catch_the_exact_things() {
+        let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
+        let files = [
+            file(
+                "db/migrations/0042_add_column.sql",
+                &["ALTER TABLE t ADD c INT;"],
+                &[],
+            ),
+            file(".github/workflows/ci.yml", &["  - run: make"], &[]),
+            file("go.mod", &["require example.com/lib v1.2.0"], &[]),
+            file("api/v1/orders.proto", &["  string id = 1;"], &[]),
+            file("AGENTS.md", &["- a rule"], &[]),
+        ];
+        assert_eq!(
+            names(&rules.hits(&files)),
+            vec!["schema", "ci", "dependencies", "api", "agent-instructions"]
+        );
+    }
+
+    #[test]
+    fn an_ordinary_change_hits_nothing() {
+        let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
+        let files = [file(
+            "internal/search/rank.go",
+            &["return score * 2"],
+            &["return score"],
+        )];
+        assert!(rules.hits(&files).is_empty());
+    }
+
+    #[test]
+    fn a_path_topic_can_ignore_tests() {
+        let rules = Rules::from_toml(
+            "[[topic]]\nname = \"billing\"\npaths = ['(^|/)billing/']\nignore_tests = true\n",
+        )
+        .unwrap();
+        assert!(rules
+            .hits(&[file("billing/charge_test.go", &["x"], &[])])
+            .is_empty());
+        let hits = rules.hits(&[file("billing/charge.go", &["x"], &[])]);
+        assert_eq!(names(&hits), vec!["billing"]);
+        assert_eq!(hits[0].evidence[0].line, None);
+    }
+
+    #[test]
+    fn a_switch_topic_needs_the_added_and_removed_line_in_one_file() {
+        let rules = Rules::from_toml(
+            "[[topic]]\nname = \"orm-to-raw-sql\"\nremoved = ['\"gorm\\.io/']\nadded = ['\"database/sql\"']\n",
+        )
+        .unwrap();
+        let switched = file(
+            "store/user.go",
+            &["\t\"database/sql\""],
+            &["\t\"gorm.io/gorm\""],
+        );
+        let hits = rules.hits(&[switched]);
+        assert_eq!(names(&hits), vec!["orm-to-raw-sql"]);
+        assert_eq!(
+            hits[0].evidence[0].line.as_deref(),
+            Some("+\"database/sql\"")
+        );
+
+        let split = [
+            file("store/a.go", &["\t\"database/sql\""], &[]),
+            file("store/b.go", &[], &["\t\"gorm.io/gorm\""]),
+        ];
+        assert!(rules.hits(&split).is_empty());
+    }
+
+    #[test]
+    fn a_rename_out_of_a_watched_path_still_hits() {
+        let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
+        let moved = FileDiff {
+            path: "archive/0042.sql".into(),
+            old_path: Some("db/migrations/0042.sql".into()),
+            status: "renamed",
+            ..FileDiff::default()
+        };
+        assert_eq!(names(&rules.hits(&[moved])), vec!["schema"]);
+    }
+
+    #[test]
+    fn evidence_is_capped_but_the_file_count_is_not() {
+        let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
+        let files: Vec<FileDiff> = (0..8)
+            .map(|i| file(&format!("db/migrations/{i}.sql"), &["x"], &[]))
+            .collect();
+        let hits = rules.hits(&files);
+        assert_eq!(hits[0].files, 8);
+        assert_eq!(hits[0].evidence.len(), MAX_EVIDENCE);
+    }
+
+    #[test]
+    fn a_topic_with_no_patterns_or_an_unknown_key_is_refused() {
+        assert!(Rules::from_toml("[[topic]]\nname = \"empty\"\n").is_err());
+        assert!(
+            Rules::from_toml("[[topic]]\nname = \"x\"\npaths = ['a']\npath = ['a']\n").is_err()
+        );
+        assert!(Rules::from_toml("[[topic]]\nname = \"x\"\npaths = ['(']\n").is_err());
+    }
+
+    #[test]
+    fn kinds_sort_generated_before_test_before_docs() {
+        let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
+        assert_eq!(rules.kind("api/v1/orders.pb.go"), "generated");
+        assert_eq!(rules.kind("billing/charge_test.go"), "test");
+        assert_eq!(rules.kind("web/src/cart.test.tsx"), "test");
+        assert_eq!(rules.kind("docs/guide.md"), "docs");
+        assert_eq!(rules.kind("billing/charge.go"), "code");
+    }
+}

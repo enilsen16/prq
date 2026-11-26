@@ -1,0 +1,20 @@
+[tools]
+rust = "stable"
+
+# Your org, team and any secrets go in mise.local.toml, which git ignores:
+#
+#   [env]
+#   PRQ_ORG = "your-org"
+#   PRQ_TEAM = "login1,login2"
+
+[tasks.test]
+description = "Run the unit tests"
+run = "cargo test"
+
+[tasks.install]
+description = "Build and install prq into ~/.cargo/bin"
+run = "cargo install --path . --locked"
+
+[tasks.prq]
+description = "Run prq from source, for example: mise run prq -- next"
+run = "cargo run --quiet --release --"

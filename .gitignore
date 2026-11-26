@@ -1,0 +1,5 @@
+/target
+# Local settings and data: org, team, secrets, watch rules and decision logs stay out of the repo.
+mise.local.toml
+*.local.toml
+*.jsonl

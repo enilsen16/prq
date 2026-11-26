@@ -1,0 +1,48 @@
+# Watch rules for prq. These are also the built-in defaults.
+#
+# To change them, copy this file to ./watch.local.toml (git-ignored) or to
+# ~/.config/prq/watch.toml, or point PRQ_WATCH_FILE at your own file.
+# A file you supply replaces the defaults, it does not add to them.
+#
+# Every pattern is a regular expression.
+#   paths    a topic hits when a changed file's path matches
+#   added    a topic hits when a line the change adds matches
+#   removed  a topic hits when a line the change removes matches
+# With paths and line patterns together, the line patterns only apply to files
+# whose path matches. With added and removed together, one file must match both.
+
+# How many leading directories name an "area" in `prq describe`.
+area_depth = 2
+
+[[topic]]
+name = "schema"
+paths = ['(^|/)migrations?/', '(^|/)schema\.(sql|prisma|rb)$']
+
+[[topic]]
+name = "ci"
+paths = ['^\.github/workflows/', '^\.circleci/', '^\.gitlab-ci\.yml$']
+
+[[topic]]
+name = "dependencies"
+paths = ['(^|/)(go\.mod|Cargo\.toml|package\.json|pyproject\.toml|requirements[^/]*\.txt|Gemfile|pom\.xml|build\.gradle(\.kts)?)$']
+
+[[topic]]
+name = "api"
+paths = ['\.proto$', '(^|/)openapi[^/]*\.(ya?ml|json)$', '\.graphql$']
+
+[[topic]]
+name = "agent-instructions"
+paths = ['(^|/)(CLAUDE|AGENTS)\.md$', '(^|/)\.claude/', '(^|/)\.cursor/']
+
+# Examples of topics you might add for your own code:
+#
+# [[topic]]
+# name = "billing"
+# paths = ['(^|/)(billing|payments?|invoices?)/']
+# ignore_tests = true
+#
+# A change of approach: one file drops one library and picks up another.
+# [[topic]]
+# name = "orm-to-raw-sql"
+# removed = ['"gorm\.io/']
+# added = ['"database/sql"']
