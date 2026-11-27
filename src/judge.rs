@@ -375,8 +375,18 @@ fn parse_answer(reply: &Reply, keys: &[&str]) -> Result<Answers, String> {
             .ok_or("answer opens a code fence and does not close it")?
             .trim();
     }
-    let raw: RawAnswer =
-        serde_json::from_str(text).map_err(|e| format!("answer is not one JSON object: {e}"))?;
+    // The model sometimes adds a stray tag such as "<br>" after the object. Only
+    // that is let through: prose or a second object still breaks the shape.
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<RawAnswer>();
+    let raw = stream
+        .next()
+        .ok_or("answer is empty")?
+        .map_err(|e| format!("answer is not one JSON object: {e}"))?;
+    static TRAILER: OnceLock<Regex> = OnceLock::new();
+    let trailer = TRAILER.get_or_init(|| Regex::new(r"^(\s|</?[a-z]+ ?/?>)*$").unwrap());
+    if !trailer.is_match(&text[stream.byte_offset()..]) {
+        return Err("answer is not one JSON object: text follows it".into());
+    }
     if let Some(k) = raw.flags.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(format!("answer has an unexpected key {k}"));
     }
@@ -486,6 +496,15 @@ mod tests {
         let mut config = judge().config;
         config.asks = 0;
         assert!(Judge::new(config, judge().questions).is_err());
+    }
+
+    #[test]
+    fn a_stray_tag_after_the_object_is_ignored_but_a_second_object_is_not() {
+        let keys = ["money", "inventory"];
+        let one = r#"{"money": false, "inventory": false, "evidence": [], "summary": "s"}"#;
+        assert!(parse_answer(&reply(&format!("{one}\n\n<br>")), &keys).is_ok());
+        let two = format!("{one}\n{}", one.replace("false", "true"));
+        assert!(parse_answer(&reply(&two), &keys).is_err());
     }
 
     #[test]
