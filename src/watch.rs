@@ -176,6 +176,20 @@ impl Rules {
         }
     }
 
+    /// The diff the judge reads. Generated files are left out when the change
+    /// also touches a file that is not generated, since they follow from it.
+    /// A change made only of generated files is read whole, so none goes unread.
+    pub fn judge_input<'a>(&self, diff: &'a str, files: &[FileDiff]) -> std::borrow::Cow<'a, str> {
+        let generated = |path: &str| self.kind(path) == "generated";
+        let some = files.iter().any(|f| generated(&f.path));
+        let all = files.iter().all(|f| generated(&f.path));
+        if some && !all {
+            std::borrow::Cow::Owned(crate::diff::without(diff, generated))
+        } else {
+            std::borrow::Cow::Borrowed(diff)
+        }
+    }
+
     pub fn hits(&self, files: &[FileDiff]) -> Vec<TopicHit> {
         self.topics
             .iter()
@@ -381,6 +395,19 @@ mod tests {
                 != rules.hash
         );
         assert!(Rules::from_toml(&text.replace("region", "zone")).is_err());
+    }
+
+    #[test]
+    fn the_judge_skips_generated_files_only_beside_other_files() {
+        let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
+        let code = "diff --git a/pay/fee.go b/pay/fee.go\n@@ -1 +1 @@\n-a\n+b\n";
+        let generated = "diff --git a/api/fee.pb.go b/api/fee.pb.go\n@@ -1 +1 @@\n-c\n+d\n";
+        let both = format!("{code}{generated}");
+        assert_eq!(rules.judge_input(&both, &crate::diff::parse(&both)), code);
+        assert_eq!(
+            rules.judge_input(generated, &crate::diff::parse(generated)),
+            generated
+        );
     }
 
     #[test]

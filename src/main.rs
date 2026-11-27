@@ -459,6 +459,7 @@ fn judge_file(rules: &watch::Rules, path: &str) -> Result<JudgeOut, String> {
         input_tokens: 0,
         output_tokens: 0,
     };
+    let text = rules.judge_input(&text, &diff::parse(&text));
     if !j.fits(&text) {
         out.error = Some("diff too large".into());
         return Ok(out);

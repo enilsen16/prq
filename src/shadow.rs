@@ -172,11 +172,15 @@ pub fn evaluate(
         Some(DiffFetch::Text(text)) => Some(text.as_str()),
         _ => None,
     };
+    let mut judged = None;
     let (topics, diff_state) = match (text, &raw) {
         (Some(text), _) => {
             let files = diff::parse(text);
             let topics = rules.hits(&files).into_iter().map(|t| t.name).collect();
-            let state = if rules.judge.as_ref().is_some_and(|j| !j.fits(text)) {
+            let input = rules.judge_input(text, &files);
+            let fits = rules.judge.as_ref().is_none_or(|j| j.fits(&input));
+            judged = Some(input);
+            let state = if !fits {
                 DiffState::TooLarge
             } else {
                 DiffState::Read {
@@ -190,7 +194,7 @@ pub fn evaluate(
         (None, Some(DiffFetch::TooLarge(_))) => (Vec::new(), DiffState::TooLarge),
         _ => (Vec::new(), DiffState::Unreadable),
     };
-    let asked = match (&rules.judge, text) {
+    let asked = match (&rules.judge, &judged) {
         (Some(j), Some(text)) if rule_reasons(&topics, &diff_state).is_empty() => {
             Some(ask(j, text)?)
         }

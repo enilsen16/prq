@@ -6,7 +6,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// One diff gets this long in total, so a dead network holds up a run for minutes, not hours.
+const BUDGET: Duration = Duration::from_secs(300);
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Evidence is for a person to trace a call, so a few short entries are enough.
 const MAX_EVIDENCE: usize = 10;
@@ -195,8 +199,9 @@ impl Judge {
             output_tokens: 0,
         };
         let mut runs = Vec::new();
+        let deadline = Instant::now() + BUDGET;
         for _ in 0..self.config.asks {
-            let one = self.ask_run(diff, token)?;
+            let one = self.ask_run(diff, token, deadline)?;
             total.input_tokens += one.input_tokens;
             total.output_tokens += one.output_tokens;
             match one.result {
@@ -213,7 +218,7 @@ impl Judge {
 
     /// Asks again once when the answer breaks its shape, because the model
     /// sometimes drops a key at random. A second bad answer stands as a failure.
-    fn ask_run(&self, diff: &str, token: &str) -> Result<Asked, String> {
+    fn ask_run(&self, diff: &str, token: &str, deadline: Instant) -> Result<Asked, String> {
         let keys = self.keys();
         let mut asked = Asked {
             result: Err(String::new()),
@@ -221,7 +226,7 @@ impl Judge {
             output_tokens: 0,
         };
         for _ in 0..2 {
-            asked.result = match self.ask_once(diff, token)? {
+            asked.result = match self.ask_once(diff, token, deadline)? {
                 Ok(reply) => {
                     asked.input_tokens += reply.input_tokens;
                     asked.output_tokens += reply.output_tokens;
@@ -239,7 +244,12 @@ impl Judge {
 
     /// One Converse call, retried on throttling and network errors. The inner
     /// Err is a call that failed, the outer one a refused key.
-    fn ask_once(&self, diff: &str, token: &str) -> Result<Result<Reply, String>, String> {
+    fn ask_once(
+        &self,
+        diff: &str,
+        token: &str,
+        deadline: Instant,
+    ) -> Result<Result<Reply, String>, String> {
         let body = self.request_body(diff).to_string();
         let url = self.url();
         let mut last = String::new();
@@ -247,8 +257,14 @@ impl Judge {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_secs(3 * attempt));
             }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left < Duration::from_secs(1) {
+                return Ok(Err(format!(
+                    "model call ran out of time; last error: {last}"
+                )));
+            }
             let resp = ureq::post(&url)
-                .timeout(Duration::from_secs(180))
+                .timeout(left.min(CALL_TIMEOUT))
                 .set("Authorization", &format!("Bearer {token}"))
                 .set("Content-Type", "application/json")
                 .send_string(&body);

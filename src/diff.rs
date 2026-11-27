@@ -65,6 +65,23 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
     files
 }
 
+/// The diff without the files `drop` names. A file's section runs from its
+/// "diff --git" line to the next one.
+pub fn without(diff: &str, drop: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(diff.len());
+    let mut keep = true;
+    for line in diff.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let rest = rest.trim_end();
+            keep = !drop(rest.rsplit_once(" b/").map_or(rest, |(_, p)| p));
+        }
+        if keep {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Git's own rule for a hunk header, a line that starts with a letter, "_" or "$",
 /// plus an indented declaration, so a method inside a module or class is a scope.
 fn opens_scope(text: &str) -> bool {
@@ -131,6 +148,14 @@ rename to new/name.go
             "diff --git a/a.go b/a.go\n@@ -1,3 +1,3 @@ func First() {\n-\t// old\n+\t// new\n",
         );
         assert!(files[0].scopes.is_empty());
+    }
+
+    #[test]
+    fn without_drops_whole_file_sections() {
+        let kept = without(SAMPLE, |p| p.ends_with(".md"));
+        let paths: Vec<String> = parse(&kept).into_iter().map(|f| f.path).collect();
+        assert_eq!(paths, vec!["billing/charge.go", "new/name.go"]);
+        assert!(!kept.contains("a heading that looks like a header"));
     }
 
     #[test]
