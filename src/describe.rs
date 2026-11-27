@@ -41,6 +41,8 @@ pub struct Symbols {
     pub removed: Vec<Symbol>,
     /// Declared on both a removed and an added line, so its signature or kind changed.
     pub changed: Vec<Symbol>,
+    /// Declared on an unchanged line, with changed lines inside it.
+    pub edited: Vec<Symbol>,
     /// How many symbols the three lists left out.
     pub more: usize,
 }
@@ -120,6 +122,7 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
     let mut split = Split::default();
     let mut areas: BTreeMap<String, Area> = BTreeMap::new();
     let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut edited = Vec::new();
     let mut tests_added = Vec::new();
 
     for f in files {
@@ -154,6 +157,12 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
                 changed.extend(new.iter().filter(|n| old.contains(n)).map(symbol));
                 added.extend(new.iter().filter(|n| !old.contains(n)).map(symbol));
                 removed.extend(old.iter().filter(|n| !new.contains(n)).map(symbol));
+                edited.extend(
+                    declared(&f.scopes)
+                        .iter()
+                        .filter(|n| !new.contains(n) && !old.contains(n))
+                        .map(symbol),
+                );
             }
             _ => {}
         }
@@ -161,11 +170,11 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
 
     let mut areas: Vec<Area> = areas.into_values().collect();
     areas.sort_by(|a, b| b.lines.cmp(&a.lines).then(a.path.cmp(&b.path)));
-    let more = [&added, &removed, &changed]
+    let more = [&added, &removed, &changed, &edited]
         .iter()
         .map(|l| l.len().saturating_sub(MAX_SYMBOLS))
         .sum();
-    for list in [&mut added, &mut removed, &mut changed] {
+    for list in [&mut added, &mut removed, &mut changed, &mut edited] {
         list.truncate(MAX_SYMBOLS);
     }
     tests_added.truncate(MAX_TESTS);
@@ -181,6 +190,7 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
             added,
             removed,
             changed,
+            edited,
             more,
         },
         tests_added,
@@ -271,6 +281,17 @@ diff --git a/README.md b/README.md
         assert_eq!(names(&d.symbols.changed), vec!["capture"]);
         assert_eq!(d.symbols.more, 0);
         assert_eq!(d.tests_added, vec!["TestRetryBusy"]);
+    }
+
+    #[test]
+    fn a_body_edit_lists_the_function_as_edited() {
+        let files = diff::parse(
+            "diff --git a/cart/add.go b/cart/add.go\n@@ -4,3 +4,4 @@ func Add(n int) int {\n \tkeep()\n+\tcheck(n)\n",
+        );
+        let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
+        let d = describe("fix: check the count", &files, &rules);
+        assert_eq!(names(&d.symbols.edited), vec!["Add"]);
+        assert!(d.symbols.changed.is_empty());
     }
 
     #[test]
