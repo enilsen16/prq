@@ -1,6 +1,7 @@
 //! Compares shadow verdicts with what people did with the same pull requests.
 
-use crate::github::{fetch_laters, fetch_outcomes};
+use crate::diff::{self, FileDiff};
+use crate::github::{fetch_diff, fetch_laters, fetch_outcomes, parse_ref, DiffFetch};
 use crate::shadow::{read_log, Logged};
 use crate::watch::Rules;
 use serde::Serialize;
@@ -117,8 +118,9 @@ pub fn later(node: &Value) -> Option<Later> {
     })
 }
 
-/// A revert names the original in its title. A fix counts when it starts with
-/// "fix" and shares a hand-written file with the original.
+/// A revert names the original in its title. A fix is a candidate when it starts
+/// with "fix" and shares a hand-written file with the original. Sharing a file
+/// says little on its own, so `summarize` also wants `reworks` to hold for a fix.
 pub fn is_follow_up(p: &Outcome, l: &Later, rules: &Rules) -> bool {
     let Some(merged) = p.merged_at else {
         return false;
@@ -138,6 +140,73 @@ pub fn is_follow_up(p: &Outcome, l: &Later, rules: &Rules) -> bool {
         && l.files
             .iter()
             .any(|f| p.files.contains(f) && rules.kind(f) != "generated")
+}
+
+/// A line short enough to recur by chance in one file, such as a brace or a
+/// bare error return, or a comment, proves nothing about which change it came from.
+fn telling(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let comment = ["//", "#", "/*", "*", "--"]
+        .iter()
+        .any(|c| t.starts_with(c));
+    (t.len() >= 20 && !comment).then_some(t)
+}
+
+/// True when the later change removes or rewrites a line the original added in
+/// the same code file. A fix that only adds lines elsewhere in a shared file was
+/// not caused by the original, as far as the diffs can show. Tests and docs do
+/// not count: fixture lines repeat, and a reworked test alone is not a defect.
+pub fn reworks(original: &[FileDiff], later: &[FileDiff], rules: &Rules) -> bool {
+    later.iter().any(|l| {
+        let old = l.old_path.as_deref().unwrap_or(&l.path);
+        rules.kind(&l.path) == "code"
+            && original
+                .iter()
+                .filter(|o| o.path == l.path || o.path == old)
+                .any(|o| {
+                    let added: Vec<&str> = o.added.iter().filter_map(|a| telling(a)).collect();
+                    l.removed
+                        .iter()
+                        .filter_map(|r| telling(r))
+                        .any(|r| added.contains(&r))
+                })
+    })
+}
+
+/// Parsed diffs by pull request URL. A URL that is missing could not be read.
+pub type Diffs = HashMap<String, Vec<FileDiff>>;
+
+fn fix_candidates<'a>(
+    o: &'a Outcome,
+    laters: &'a HashMap<String, Vec<Later>>,
+    rules: &'a Rules,
+) -> impl Iterator<Item = &'a Later> {
+    laters
+        .get(&o.repo)
+        .into_iter()
+        .flatten()
+        .filter(move |l| is_follow_up(o, l, rules))
+}
+
+/// Every pull request whose diff `summarize` needs: each original with a fix
+/// candidate, and those candidates. Reverts need no diff.
+pub fn diffs_needed(
+    outcomes: &HashMap<String, Outcome>,
+    laters: &HashMap<String, Vec<Later>>,
+    rules: &Rules,
+) -> Vec<String> {
+    let mut urls = std::collections::BTreeSet::new();
+    for o in outcomes.values() {
+        for l in fix_candidates(o, laters, rules).filter(|l| !is_revert(l)) {
+            urls.insert(o.url.clone());
+            urls.insert(l.url.clone());
+        }
+    }
+    urls.into_iter().collect()
+}
+
+fn is_revert(l: &Later) -> bool {
+    l.title.to_lowercase().starts_with("revert")
 }
 
 #[derive(Default, Serialize)]
@@ -167,6 +236,8 @@ pub struct Report {
     pub checked: usize,
     pub unchecked: usize,
     pub follow_up_scan_capped: bool,
+    /// Fix candidates counted as follow-ups because one of the two diffs could not be read.
+    pub follow_ups_unread: usize,
     pub verdicts: BTreeMap<String, VerdictStats>,
     pub would_approve_follow_ups: Vec<FollowUp>,
 }
@@ -204,6 +275,7 @@ pub fn summarize(
     entries: &[Logged],
     outcomes: &HashMap<String, Outcome>,
     laters: &HashMap<String, Vec<Later>>,
+    diffs: &Diffs,
     rules: &Rules,
 ) -> Report {
     let mut report = Report {
@@ -212,8 +284,7 @@ pub fn summarize(
     };
     let mut hours: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for e in entries {
-        let stats = report.verdicts.entry(e.verdict.clone()).or_default();
-        stats.count += 1;
+        report.verdicts.entry(e.verdict.clone()).or_default().count += 1;
         let Some(o) = outcomes.get(&e.url) else {
             report.unchecked += 1;
             continue;
@@ -222,7 +293,8 @@ pub fn summarize(
         if o.merged_at.is_none() {
             continue;
         }
-        stats.merged += 1;
+        report.verdicts.entry(e.verdict.clone()).or_default().merged += 1;
+        let stats = report.verdicts.entry(e.verdict.clone()).or_default();
         if o.human_approved {
             stats.human_approved += 1;
             if o.commits_after_head == Some(0) {
@@ -232,13 +304,21 @@ pub fn summarize(
         if let Some(h) = o.hours_to_approval {
             hours.entry(e.verdict.clone()).or_default().push(h);
         }
-        let by: Vec<String> = laters
-            .get(&o.repo)
-            .into_iter()
-            .flatten()
-            .filter(|l| is_follow_up(o, l, rules))
-            .map(|l| l.url.clone())
-            .collect();
+        let mut by: Vec<String> = Vec::new();
+        for l in fix_candidates(o, laters, rules) {
+            let counts = is_revert(l)
+                || match (diffs.get(&o.url), diffs.get(&l.url)) {
+                    (Some(a), Some(b)) => reworks(a, b, rules),
+                    // An unread diff cannot clear the original, so it counts and is reported.
+                    _ => {
+                        report.follow_ups_unread += 1;
+                        true
+                    }
+                };
+            if counts {
+                by.push(l.url.clone());
+            }
+        }
         if !by.is_empty() {
             stats.with_follow_up += 1;
             if e.verdict == "would-approve" {
@@ -265,7 +345,19 @@ pub fn build(log: &str, rules: &Rules, limit: usize) -> Result<Report, String> {
     let entries = latest(&read_log(&text));
     let outcomes = fetch_outcomes(&entries[..entries.len().min(limit)]);
     let (laters, capped) = fetch_laters(&outcomes)?;
-    let mut r = summarize(&entries, &outcomes, &laters, rules);
+    let urls = diffs_needed(&outcomes, &laters, rules);
+    let diffs: Diffs = crate::parallel::parallel_map(&urls, 8, |url| {
+        let (owner, name, number) = parse_ref(url, "").ok()?;
+        match fetch_diff(&owner, &name, number) {
+            DiffFetch::Text(text) => Some((url.clone(), diff::parse(&text))),
+            DiffFetch::TooLarge(_) | DiffFetch::Failed(_) => None,
+        }
+    })
+    .into_iter()
+    .flatten()
+    .flatten()
+    .collect();
+    let mut r = summarize(&entries, &outcomes, &laters, &diffs, rules);
     r.log = log.to_string();
     r.follow_up_scan_capped = capped;
     Ok(r)
@@ -411,7 +503,7 @@ mod tests {
             "acme/shop".to_string(),
             vec![later(10, "revert #7", "2026-03-03T00:00:00Z", &[])],
         )]);
-        let r = summarize(&entries, &outcomes, &laters, &rules());
+        let r = summarize(&entries, &outcomes, &laters, &Diffs::new(), &rules());
         assert_eq!((r.entries, r.checked, r.unchecked), (2, 1, 1));
         let wa = &r.verdicts["would-approve"];
         assert_eq!(
@@ -438,6 +530,7 @@ mod tests {
             "checked",
             "unchecked",
             "followUpScanCapped",
+            "followUpsUnread",
             "verdicts",
             "wouldApproveFollowUps",
         ] {
@@ -454,6 +547,114 @@ mod tests {
         ] {
             assert!(v["verdicts"]["would-approve"].get(k).is_some(), "{k}");
         }
+    }
+
+    fn file(path: &str, added: &[&str], removed: &[&str]) -> FileDiff {
+        FileDiff {
+            path: path.into(),
+            status: "modified",
+            added: added.iter().map(|l| l.to_string()).collect(),
+            removed: removed.iter().map(|l| l.to_string()).collect(),
+            ..FileDiff::default()
+        }
+    }
+
+    #[test]
+    fn a_fix_reworks_the_original_only_when_it_removes_a_line_the_original_added() {
+        let r = rules();
+        let mut original = vec![file(
+            "shop/coupon.go",
+            &[
+                "\ttotal := price - coupon.Amount",
+                "\t}",
+                "\t// round the total down",
+            ],
+            &[],
+        )];
+        let rewrites = vec![file(
+            "shop/coupon.go",
+            &["\ttotal := max(price-coupon.Amount, 0)"],
+            &["  total := price - coupon.Amount"],
+        )];
+        assert!(reworks(&original, &rewrites, &r));
+        original.push(file(
+            "shop/coupon_test.go",
+            &["\ttotal := price - coupon.Amount"],
+            &[],
+        ));
+        let mut renamed = rewrites.clone();
+        renamed[0].path = "shop/discount.go".into();
+        renamed[0].old_path = Some("shop/coupon.go".into());
+        assert!(reworks(&original, &renamed, &r));
+        for unrelated in [
+            // Same file, but the removed line is not one the original added.
+            file("shop/coupon.go", &[], &["\tlimit := coupon.MaxUses - used"]),
+            // Braces, short lines and comments recur by chance.
+            file("shop/coupon.go", &[], &["\t}", "\t// round the total down"]),
+            // The same line in another file.
+            file("shop/cart.go", &[], &["\ttotal := price - coupon.Amount"]),
+            // The same line in a test.
+            file(
+                "shop/coupon_test.go",
+                &[],
+                &["\ttotal := price - coupon.Amount"],
+            ),
+            // Only adds lines.
+            file("shop/coupon.go", &["\tlog.Info(\"coupon applied\")"], &[]),
+        ] {
+            assert!(
+                !reworks(&original, std::slice::from_ref(&unrelated), &r),
+                "{unrelated:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fix_in_a_shared_file_counts_only_when_it_reworks_the_original() {
+        let url = "https://github.com/acme/shop/pull/7".to_string();
+        let fix = "https://github.com/acme/shop/pull/11".to_string();
+        let entries = vec![logged(&url, "b2", "would-approve")];
+        let outcomes = HashMap::from([(url.clone(), outcome("acme/shop", &node(), "b2"))]);
+        let laters = HashMap::from([(
+            "acme/shop".to_string(),
+            vec![later(
+                11,
+                "fix: coupon rounding",
+                "2026-03-03T00:00:00Z",
+                &["shop/coupon.go"],
+            )],
+        )]);
+        assert_eq!(
+            diffs_needed(&outcomes, &laters, &rules()),
+            vec![fix.clone(), url.clone()]
+        );
+        let added = "\ttotal := price - coupon.Amount";
+        let original = vec![file("shop/coupon.go", &[added], &[])];
+        let run = |later: Option<Vec<FileDiff>>| {
+            let mut diffs = Diffs::from([(url.clone(), original.clone())]);
+            if let Some(d) = later {
+                diffs.insert(fix.clone(), d);
+            }
+            let r = summarize(&entries, &outcomes, &laters, &diffs, &rules());
+            (
+                r.verdicts["would-approve"].with_follow_up,
+                r.follow_ups_unread,
+            )
+        };
+        assert_eq!(
+            run(Some(vec![file("shop/coupon.go", &[], &[added])])),
+            (1, 0)
+        );
+        assert_eq!(
+            run(Some(vec![file(
+                "shop/coupon.go",
+                &["\tlog.Info(\"coupon applied\")"],
+                &[]
+            )])),
+            (0, 0)
+        );
+        // A diff that could not be read cannot clear the original.
+        assert_eq!(run(None), (1, 1));
     }
 
     #[test]

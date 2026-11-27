@@ -52,7 +52,10 @@ shadow approver (GitHub only, records what it would approve, never writes to Git
                        the same over merged team PRs, newest first. Readiness is not
                        checked, only the change. Default log ~/.local/state/prq/replay.jsonl
   shadow report        compare a log's verdicts with what people did: approvals, hours
-                       to approval, commits after the judged head, reverts and fixes
+                       to approval, commits after the judged head, reverts and fixes.
+                       A later fix PR counts as a follow-up only when it removes or
+                       rewrites a code line the judged PR added (tests, docs, comments
+                       and lines under 20 characters do not count)
   judge --diff-file F  ask the judge about one diff file, without GitHub
 
   Steps per PR: readiness from GitHub, watch topics from the diff, then one model call
@@ -133,10 +136,11 @@ output
             {checked, skipped, judged, verdicts: {verdict: n}, reasons: {code: n},
              judgeFailures, inputTokens, outputTokens, log}
   log line  {time, source (run|replay), repo, number, url, title, author, head, verdict,
-             reasons, topics, judge: {answers: {key: bool}, evidence, summary} | null,
+             reasons, risk: [code] | null, topics, judge: {answers: {key: bool}, evidence, summary} | null,
              judgeError, model, inputTokens, outputTokens, rules (hash of the rule file)}
   shadow report
             {log, entries, checked, unchecked, followUpScanCapped,
+             followUpsUnread (fixes counted because a diff could not be read),
              verdicts: {verdict: {count, merged, humanApproved, approvedNoFurtherCommits,
                         approvedNoFurtherCommitsShare, withFollowUp, medianHoursToApproval}},
              wouldApproveFollowUps: [{url, by: [url]}]}
