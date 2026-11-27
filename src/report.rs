@@ -161,21 +161,33 @@ fn telling(line: &str) -> Option<&str> {
 /// the same code file. A fix that only adds lines elsewhere in a shared file was
 /// not caused by the original, as far as the diffs can show. Tests and docs do
 /// not count: fixture lines repeat, and a reworked test alone is not a defect.
-pub fn reworks(original: &[FileDiff], later: &[FileDiff], rules: &Rules) -> bool {
-    later.iter().any(|l| {
+#[cfg(test)]
+fn reworks(original: &[FileDiff], later: &[FileDiff], rules: &Rules) -> bool {
+    !reworked(original, later, rules).is_empty()
+}
+
+/// The lines the original added that the later change removed, as "path: line".
+/// A line the original added more than once in a file is left out, because a
+/// repeated line such as a field assignment matches by chance.
+pub fn reworked(original: &[FileDiff], later: &[FileDiff], rules: &Rules) -> Vec<String> {
+    let mut lines = Vec::new();
+    for l in later.iter().filter(|l| rules.kind(&l.path) == "code") {
         let old = l.old_path.as_deref().unwrap_or(&l.path);
-        rules.kind(&l.path) == "code"
-            && original
-                .iter()
-                .filter(|o| o.path == l.path || o.path == old)
-                .any(|o| {
-                    let added: Vec<&str> = o.added.iter().filter_map(|a| telling(a)).collect();
-                    l.removed
-                        .iter()
-                        .filter_map(|r| telling(r))
-                        .any(|r| added.contains(&r))
-                })
-    })
+        for o in original
+            .iter()
+            .filter(|o| o.path == l.path || o.path == old)
+        {
+            let added: Vec<&str> = o.added.iter().filter_map(|a| telling(a)).collect();
+            let once = |r: &str| added.iter().filter(|a| **a == r).count() == 1;
+            for r in l.removed.iter().filter_map(|r| telling(r)) {
+                let line = format!("{}: {r}", l.path);
+                if once(r) && !lines.contains(&line) {
+                    lines.push(line);
+                }
+            }
+        }
+    }
+    lines
 }
 
 /// Parsed diffs by pull request URL. A URL that is missing could not be read.
@@ -231,7 +243,11 @@ pub struct VerdictStats {
 pub struct FollowUp {
     pub url: String,
     pub by: Vec<String>,
+    /// A few of the lines the later changes reworked, for a person to grade. Empty for a revert.
+    pub lines: Vec<String>,
 }
+
+const MAX_LINES: usize = 5;
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -310,10 +326,19 @@ pub fn summarize(
             hours.entry(e.verdict.clone()).or_default().push(h);
         }
         let mut by: Vec<String> = Vec::new();
+        let mut lines: Vec<String> = Vec::new();
         for l in fix_candidates(o, laters, rules) {
             let counts = is_revert(l)
                 || match (diffs.get(&o.url), diffs.get(&l.url)) {
-                    (Some(a), Some(b)) => reworks(a, b, rules),
+                    (Some(a), Some(b)) => {
+                        let hit = reworked(a, b, rules);
+                        lines.extend(
+                            hit.iter()
+                                .take(MAX_LINES.saturating_sub(lines.len()))
+                                .cloned(),
+                        );
+                        !hit.is_empty()
+                    }
                     // An unread diff cannot clear the original, so it counts and is reported.
                     _ => {
                         report.follow_ups_unread += 1;
@@ -330,6 +355,7 @@ pub fn summarize(
                 report.would_approve_follow_ups.push(FollowUp {
                     url: o.url.clone(),
                     by,
+                    lines,
                 });
             }
         }
@@ -608,6 +634,18 @@ mod tests {
         renamed[0].path = "shop/discount.go".into();
         renamed[0].old_path = Some("shop/coupon.go".into());
         assert!(reworks(&original, &renamed, &r));
+        assert_eq!(
+            reworked(&original, &rewrites, &r),
+            vec!["shop/coupon.go: total := price - coupon.Amount"]
+        );
+        // A line the original added twice in the file matches by chance.
+        let twice = vec![file(
+            "shop/order.go",
+            &["	orderId: payload.orderId,", "	orderId: payload.orderId,"],
+            &[],
+        )];
+        let drops_one = file("shop/order.go", &[], &["	orderId: payload.orderId,"]);
+        assert!(!reworks(&twice, std::slice::from_ref(&drops_one), &r));
         for unrelated in [
             // Same file, but the removed line is not one the original added.
             file("shop/coupon.go", &[], &["\tlimit := coupon.MaxUses - used"]),

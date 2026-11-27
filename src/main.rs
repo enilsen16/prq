@@ -55,7 +55,8 @@ shadow approver (GitHub only, records what it would approve, never writes to Git
                        to approval, commits after the judged head, reverts and fixes.
                        A later fix PR counts as a follow-up only when it removes or
                        rewrites a code line the judged PR added (tests, docs, comments
-                       and lines under 20 characters do not count), and it names
+                       lines under 20 characters and lines the judged PR added twice do
+                       not count), and it names
                        another ticket in its title or none
   judge --diff-file F  ask the judge about one diff file, without GitHub
 
@@ -146,7 +147,7 @@ output
              followUpsUnread (fixes counted because a diff could not be read),
              verdicts: {verdict: {count, merged, humanApproved, approvedNoFurtherCommits,
                         approvedNoFurtherCommitsShare, withFollowUp, medianHoursToApproval}},
-             wouldApproveFollowUps: [{url, by: [url]}]}
+             wouldApproveFollowUps: [{url, by: [url], lines: [\"path: reworked line\"]}]}
   judge     {model, judge: {answers, evidence, summary} | null, error, inputTokens,
              outputTokens}
   item.turn        approve | re-review | review | fix | merge   (viewer acts)

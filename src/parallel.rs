@@ -72,16 +72,15 @@ mod tests {
         let items: Vec<u64> = (0..9).collect();
         let start = Instant::now();
         let out = parallel_map(&items, 2, |&i| {
-            let ms = if i == 0 { 500 } else { 30 };
+            let ms = if i == 0 { 1000 } else { 30 };
             std::thread::sleep(Duration::from_millis(ms));
             Instant::now()
         });
         let finished: Vec<Duration> = out.into_iter().map(|r| r.unwrap() - start).collect();
-        assert!(finished[0] >= Duration::from_millis(500));
-        // The eight fast items run on the free worker, one after another.
-        assert!(finished[1..]
-            .iter()
-            .all(|d| *d < Duration::from_millis(450)));
+        assert!(finished[0] >= Duration::from_millis(1000));
+        // The eight fast items run on the free worker and end before the slow one,
+        // which holds on a loaded machine too, where a fixed limit would not.
+        assert!(finished[1..].iter().all(|d| *d < finished[0]));
     }
 
     #[test]
