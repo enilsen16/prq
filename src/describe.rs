@@ -77,10 +77,15 @@ fn declaration() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:func|fn|def|function|class|interface|struct|enum|trait|type)\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)",
+            r"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:func|fn|defp?|defmacrop?|function|class|interface|struct|enum|trait|type)\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)",
         )
         .expect("declaration pattern")
     })
+}
+
+/// True for a line that declares a function or type, at any indent.
+pub fn is_declaration(line: &str) -> bool {
+    declaration().is_match(line)
 }
 
 fn declared(lines: &[String]) -> Vec<String> {
@@ -292,6 +297,16 @@ diff --git a/README.md b/README.md
         let d = describe("fix: check the count", &files, &rules);
         assert_eq!(names(&d.symbols.edited), vec!["Add"]);
         assert!(d.symbols.changed.is_empty());
+    }
+
+    #[test]
+    fn an_indented_function_is_the_scope_of_the_lines_inside_it() {
+        let files = diff::parse(
+            "diff --git a/lib/cart.ex b/lib/cart.ex\n@@ -4,5 +4,6 @@ defmodule Cart do\n   defp total(items) do\n     keep()\n+    check(items)\n   end\n",
+        );
+        let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
+        let d = describe("fix: check the items", &files, &rules);
+        assert_eq!(names(&d.symbols.edited), vec!["total"]);
     }
 
     #[test]

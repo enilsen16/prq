@@ -65,11 +65,13 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
     files
 }
 
-/// Git's own rule for a hunk header: a line that starts with a letter, "_" or "$".
+/// Git's own rule for a hunk header, a line that starts with a letter, "_" or "$",
+/// plus an indented declaration, so a method inside a module or class is a scope.
 fn opens_scope(text: &str) -> bool {
     text.chars()
         .next()
         .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+        || crate::describe::is_declaration(text)
 }
 
 /// A changed comment or blank line does not make its function an edited one.
