@@ -58,6 +58,7 @@ paths = ['(^|/)(CLAUDE|AGENTS)\.md$', '(^|/)\.claude/', '(^|/)\.cursor/']
 # region = "us-east-1"
 # max_diff_bytes = 150000              # larger diffs are not sent and need a person
 # max_tokens = 2500
+# asks = 3                             # ask this many times, true when any run says true. Default 1
 # context = "It comes from a web shop that sells and ships goods."
 #
 # [[question]]

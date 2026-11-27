@@ -22,6 +22,10 @@ pub struct JudgeConfig {
     pub max_diff_bytes: usize,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    /// How many times each diff is asked. An answer is true when any run says true,
+    /// because one run alone can change its answer on the same diff.
+    #[serde(default = "default_asks")]
+    pub asks: u32,
     /// Sentences about the codebase that help the model read the diff.
     #[serde(default)]
     pub context: String,
@@ -29,6 +33,10 @@ pub struct JudgeConfig {
 
 fn default_max_diff_bytes() -> usize {
     150_000
+}
+
+fn default_asks() -> u32 {
+    1
 }
 
 fn default_max_tokens() -> u32 {
@@ -104,6 +112,9 @@ impl Judge {
         if config.model.is_empty() {
             return Err("judge model is empty".into());
         }
+        if !(1..=5).contains(&config.asks) {
+            return Err(format!("judge asks is {}, allowed 1 to 5", config.asks));
+        }
         if questions.is_empty() {
             return Err("a [judge] section needs at least one [[question]]".into());
         }
@@ -174,10 +185,35 @@ impl Judge {
         self.questions.iter().map(|q| q.key.as_str()).collect()
     }
 
-    /// Asks again once when the answer breaks its shape, because the model
-    /// sometimes drops a key at random. A second bad answer stands as a failure.
+    /// Asks `asks` times and joins the runs. One failed run fails the whole
+    /// answer, so a partial read never vouches for a change.
     /// Err means the key was refused, which every later call would hit too.
     pub fn ask(&self, diff: &str, token: &str) -> Result<Asked, String> {
+        let mut total = Asked {
+            result: Err(String::new()),
+            input_tokens: 0,
+            output_tokens: 0,
+        };
+        let mut runs = Vec::new();
+        for _ in 0..self.config.asks {
+            let one = self.ask_run(diff, token)?;
+            total.input_tokens += one.input_tokens;
+            total.output_tokens += one.output_tokens;
+            match one.result {
+                Ok(a) => runs.push(a),
+                Err(e) => {
+                    total.result = Err(e);
+                    return Ok(total);
+                }
+            }
+        }
+        total.result = Ok(join(runs));
+        Ok(total)
+    }
+
+    /// Asks again once when the answer breaks its shape, because the model
+    /// sometimes drops a key at random. A second bad answer stands as a failure.
+    fn ask_run(&self, diff: &str, token: &str) -> Result<Asked, String> {
         let keys = self.keys();
         let mut asked = Asked {
             result: Err(String::new()),
@@ -244,6 +280,37 @@ impl Judge {
         }
         Ok(Err(last))
     }
+}
+
+/// Joins the runs on one diff: a flag is true when any run says true. The
+/// summary comes from the first run that raised a flag, so it matches the evidence.
+fn join(runs: Vec<Answers>) -> Answers {
+    let mut joined = Answers {
+        flags: Vec::new(),
+        evidence: Vec::new(),
+        summary: String::new(),
+    };
+    let lead = runs
+        .iter()
+        .position(|r| r.flags.iter().any(|(_, yes)| *yes))
+        .unwrap_or(0);
+    for (i, run) in runs.into_iter().enumerate() {
+        if i == lead {
+            joined.summary = run.summary;
+        }
+        for (key, yes) in run.flags {
+            match joined.flags.iter_mut().find(|(k, _)| *k == key) {
+                Some(flag) => flag.1 |= yes,
+                None => joined.flags.push((key, yes)),
+            }
+        }
+        for e in run.evidence {
+            if !joined.evidence.contains(&e) && joined.evidence.len() < MAX_EVIDENCE {
+                joined.evidence.push(e);
+            }
+        }
+    }
+    joined
 }
 
 /// The end of a rejected answer shows how it went wrong without logging all of it.
@@ -349,6 +416,7 @@ mod tests {
                 region: "us-east-1".into(),
                 max_diff_bytes: 100,
                 max_tokens: 500,
+                asks: 1,
                 context: "It comes from a shop.".into(),
             },
             vec![
@@ -363,6 +431,43 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    fn run(money: bool, inventory: bool, summary: &str) -> Answers {
+        Answers {
+            flags: vec![("money".into(), money), ("inventory".into(), inventory)],
+            evidence: vec![format!("e: {summary}")],
+            summary: summary.into(),
+        }
+    }
+
+    #[test]
+    fn a_flag_is_true_when_any_run_says_true() {
+        let a = join(vec![
+            run(false, false, "one"),
+            run(false, true, "two"),
+            run(true, false, "three"),
+        ]);
+        assert_eq!(
+            a.flags,
+            vec![("money".to_string(), true), ("inventory".to_string(), true)]
+        );
+        assert_eq!(a.summary, "two");
+        assert_eq!(a.evidence, vec!["e: one", "e: two", "e: three"]);
+    }
+
+    #[test]
+    fn runs_that_agree_on_no_stay_no() {
+        let a = join(vec![run(false, false, "one"), run(false, false, "one")]);
+        assert!(a.flags.iter().all(|(_, yes)| !yes));
+        assert_eq!((a.summary.as_str(), a.evidence.len()), ("one", 1));
+    }
+
+    #[test]
+    fn asks_outside_one_to_five_is_refused() {
+        let mut config = judge().config;
+        config.asks = 0;
+        assert!(Judge::new(config, judge().questions).is_err());
     }
 
     const VALID: &str = r#"{"money": true, "inventory": false, "evidence": ["money: shop/price.go: doubles the price"], "summary": "Prices double."}"#;
