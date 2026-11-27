@@ -110,6 +110,11 @@ fn area_of(path: &str, depth: usize) -> String {
     dirs[..dirs.len().min(depth)].join("/")
 }
 
+/// The ticket a title names, if any.
+pub fn ticket(title: &str) -> Option<String> {
+    claim(title).ticket
+}
+
 fn claim(title: &str) -> Claim {
     static KIND: OnceLock<Regex> = OnceLock::new();
     static TICKET: OnceLock<Regex> = OnceLock::new();

@@ -119,7 +119,7 @@ pub fn later(node: &Value) -> Option<Later> {
 }
 
 /// A revert names the original in its title. A fix is a candidate when it starts
-/// with "fix" and shares a hand-written file with the original. Sharing a file
+/// with "fix", names another ticket or none, and shares a hand-written file with the original. Sharing a file
 /// says little on its own, so `summarize` also wants `reworks` to hold for a fix.
 pub fn is_follow_up(p: &Outcome, l: &Later, rules: &Rules) -> bool {
     let Some(merged) = p.merged_at else {
@@ -135,6 +135,11 @@ pub fn is_follow_up(p: &Outcome, l: &Later, rules: &Rules) -> bool {
     if title.starts_with("revert") {
         return (!p.title.is_empty() && l.title.contains(&p.title))
             || l.title.contains(&format!("#{}", p.number));
+    }
+    // A later change on the same ticket is the next step of planned work, not a repair.
+    let ticket = crate::describe::ticket(&p.title);
+    if ticket.is_some() && ticket == crate::describe::ticket(&l.title) {
+        return false;
     }
     title.starts_with("fix")
         && l.files
@@ -417,6 +422,23 @@ mod tests {
             merged_at: crate::time::epoch(merged).unwrap(),
             files: files.iter().map(|f| f.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn a_fix_on_the_same_ticket_is_planned_work_not_a_follow_up() {
+        let mut o = outcome("acme/shop", &node(), "b2");
+        o.title = "feat(PAY-7): add coupons".into();
+        let r = rules();
+        let files = &["shop/coupon.go"];
+        let same = later(11, "fix(PAY-7): coupon cap", "2026-03-10T00:00:00Z", files);
+        let other = later(
+            12,
+            "fix(PAY-9): coupon rounding",
+            "2026-03-10T00:00:00Z",
+            files,
+        );
+        assert!(!is_follow_up(&o, &same, &r));
+        assert!(is_follow_up(&o, &other, &r));
     }
 
     #[test]
