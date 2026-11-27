@@ -70,14 +70,9 @@ pub fn rule_reasons(topics: &[String], diff: &DiffState) -> Vec<String> {
     reasons
 }
 
-/// Returns the verdict and every reason code behind it, in a fixed order.
-pub fn decide(f: &Facts) -> (Verdict, Vec<String>) {
-    if !f.not_ready.is_empty() {
-        return (
-            Verdict::NotReady,
-            f.not_ready.iter().map(|c| c.to_string()).collect(),
-        );
-    }
+/// What the diff and the judge say about the change, whatever its readiness.
+/// Empty means nothing sends it to a person.
+pub fn risk(f: &Facts) -> Vec<String> {
     let mut reasons = rule_reasons(f.topics, f.diff);
     match f.judge {
         JudgeState::Off => reasons.push("judge-off".into()),
@@ -97,6 +92,18 @@ pub fn decide(f: &Facts) -> (Verdict, Vec<String>) {
             );
         }
     }
+    reasons
+}
+
+/// Returns the verdict and every reason code behind it, in a fixed order.
+pub fn decide(f: &Facts) -> (Verdict, Vec<String>) {
+    if !f.not_ready.is_empty() {
+        return (
+            Verdict::NotReady,
+            f.not_ready.iter().map(|c| c.to_string()).collect(),
+        );
+    }
+    let reasons = risk(f);
     if reasons.is_empty() {
         (Verdict::WouldApprove, reasons)
     } else {

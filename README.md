@@ -105,8 +105,10 @@ For each pull request:
 
 1. Readiness comes from GitHub: draft, conflicts, CI, change requests, open threads.
 2. Watch topics come from the diff.
-3. One model call is made, and only when nothing else already needs a person. The model answers the yes-or-no questions in the watch file.
+3. One model call is made, and only when no rule already needs a person. The model answers the yes-or-no questions in the watch file.
 4. Plain code gives the verdict: `not-ready`, `needs-human` or `would-approve`. The model never decides, and an answer outside its schema counts as `needs-human`.
+
+A `not-ready` pull request is read too. Its log line keeps the blockers as `reasons` and adds `risk`, the `needs-human` codes that wait behind them. `prq list` shows both in `shadow`, so a caller can order blocked pull requests by what they change.
 
 `prq shadow replay --since DATE` runs the same steps over merged pull requests. `prq shadow report` compares a log's verdicts with what people did afterwards.
 

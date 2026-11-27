@@ -6,7 +6,7 @@ use crate::diff;
 use crate::github::{fetch_diff, parse_ref, DiffFetch};
 use crate::judge::{Answers, Asked, Judge};
 use crate::time::{format_utc, now_secs};
-use crate::verdict::{decide, rule_reasons, DiffState, Facts, JudgeState, Verdict};
+use crate::verdict::{decide, risk, rule_reasons, DiffState, Facts, JudgeState, Verdict};
 use crate::watch::Rules;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -25,6 +25,8 @@ pub struct LogLine {
     pub head: String,
     pub verdict: Verdict,
     pub reasons: Vec<String>,
+    /// On a not-ready line, what the diff and the judge would send to a person once the blockers clear.
+    pub risk: Option<Vec<String>>,
     pub topics: Vec<String>,
     pub judge: Option<Answers>,
     pub judge_error: Option<String>,
@@ -44,6 +46,10 @@ pub struct Logged {
     pub verdict: String,
     #[serde(default)]
     pub reasons: Vec<String>,
+    #[serde(default)]
+    pub risk: Option<Vec<String>>,
+    #[serde(default)]
+    pub topics: Vec<String>,
 }
 
 pub fn read_log(text: &str) -> Vec<Logged> {
@@ -53,13 +59,15 @@ pub fn read_log(text: &str) -> Vec<Logged> {
 }
 
 /// A not-ready line names its blockers, so the same head is judged again once
-/// they clear. Any other verdict settles that head for good.
+/// they clear. Any other verdict settles that head for good. A not-ready line
+/// from before diffs were read for such heads does not count, so its diff is read once.
 fn key(url: &str, head: &str, not_ready: &[&str]) -> String {
     format!("{url} {head} {}", not_ready.join(","))
 }
 
 pub fn seen(log: &[Logged]) -> HashSet<String> {
     log.iter()
+        .filter(|l| l.verdict != "not-ready" || l.risk.is_some())
         .map(|l| {
             let codes: Vec<&str> = if l.verdict == "not-ready" {
                 l.reasons.iter().map(String::as_str).collect()
@@ -87,6 +95,21 @@ pub fn settled(log: &str) -> Result<HashSet<String>, String> {
 pub struct Note {
     pub verdict: String,
     pub reasons: Vec<String>,
+    /// Only on a not-ready head whose diff was read. An empty list means nothing but the blockers stands in the way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<Vec<String>>,
+}
+
+/// What an earlier not-ready line learned from the diff of each head. The diff
+/// of a head does not change, so a later not-ready line carries this over.
+pub fn read_risks(log: &[Logged]) -> HashMap<String, (Vec<String>, Vec<String>)> {
+    log.iter()
+        .filter(|l| l.verdict == "not-ready")
+        .filter_map(|l| {
+            let risk = l.risk.clone()?;
+            Some((head_key(&l.url, &l.head), (risk, l.topics.clone())))
+        })
+        .collect()
 }
 
 /// The verdict for each head in the log. A final verdict stays, because it was
@@ -103,6 +126,7 @@ pub fn notes(log: &[Logged]) -> HashMap<String, Note> {
             Note {
                 verdict: l.verdict.clone(),
                 reasons: l.reasons.clone(),
+                risk: l.risk.clone().filter(|_| l.verdict == "not-ready"),
             },
         );
     }
@@ -132,8 +156,9 @@ fn full_repo(pr: &Pr) -> String {
     }
 }
 
-/// Works out one verdict. `ask` is only called when nothing else already sends
-/// the change to a person, so no money is spent on a foregone answer. An Err
+/// Works out one verdict. `ask` is only called when no rule already sends the
+/// change to a person, so no money is spent on a foregone answer. A not-ready
+/// pull request is read too, so its line says what waits behind the blockers. An Err
 /// from `ask` means the key was refused and is passed up to stop the run.
 pub fn evaluate(
     pr: &Pr,
@@ -143,9 +168,8 @@ pub fn evaluate(
     ask: &dyn Fn(&Judge, &str) -> Result<Asked, String>,
     source: &'static str,
 ) -> Result<LogLine, String> {
-    let ready = not_ready.is_empty();
     let text = match &raw {
-        Some(DiffFetch::Text(text)) if ready => Some(text.as_str()),
+        Some(DiffFetch::Text(text)) => Some(text.as_str()),
         _ => None,
     };
     let (topics, diff_state) = match (text, &raw) {
@@ -186,17 +210,19 @@ pub fn evaluate(
         (Some(_), Some(Ok(a))) => JudgeState::Answered(a),
         (Some(_), Some(Err(e))) => JudgeState::Failed(e),
     };
-    let (verdict, reasons) = decide(&Facts {
+    let facts = Facts {
         not_ready,
         topics: &topics,
         diff: &diff_state,
         judge: &judge,
-    });
+    };
+    let (verdict, reasons) = decide(&facts);
+    let risk = (verdict == Verdict::NotReady).then(|| risk(&facts));
     let (answers, judge_error) = match judge {
         JudgeState::Answered(a) => (Some(a), None),
         JudgeState::Failed(e) => (None, Some(e)),
         JudgeState::Off | JudgeState::Skipped => match &raw {
-            Some(DiffFetch::TooLarge(e) | DiffFetch::Failed(e)) if ready => {
+            Some(DiffFetch::TooLarge(e) | DiffFetch::Failed(e)) => {
                 (None, Some(format!("diff: {e}")))
             }
             _ => (None, None),
@@ -213,6 +239,7 @@ pub fn evaluate(
         head: pr.head.clone(),
         verdict,
         reasons,
+        risk,
         topics,
         judge: answers,
         judge_error,
@@ -221,6 +248,36 @@ pub fn evaluate(
         output_tokens,
         rules: rules.hash.clone(),
     })
+}
+
+/// The line for a not-ready head whose diff an earlier line already read.
+fn carried(
+    pr: &Pr,
+    not_ready: &[&'static str],
+    (risk, topics): &(Vec<String>, Vec<String>),
+    rules: &Rules,
+    source: &'static str,
+) -> LogLine {
+    LogLine {
+        time: now_utc(),
+        source,
+        repo: full_repo(pr),
+        number: pr.number,
+        url: pr.url.clone(),
+        title: pr.title.clone(),
+        author: pr.author.clone(),
+        head: pr.head.clone(),
+        verdict: Verdict::NotReady,
+        reasons: not_ready.iter().map(|c| c.to_string()).collect(),
+        risk: Some(risk.clone()),
+        topics: topics.clone(),
+        judge: None,
+        judge_error: None,
+        model: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        rules: rules.hash.clone(),
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -309,7 +366,9 @@ pub fn batch(
     use std::io::Write;
     use std::sync::Mutex;
     let token = bedrock_token(rules)?;
-    let seen = seen(&read_log(&read_optional(log)?));
+    let logged = read_log(&read_optional(log)?);
+    let seen = seen(&logged);
+    let risks = read_risks(&logged);
     let mut summary = Summary {
         checked: prs.len(),
         log: log.to_string(),
@@ -347,15 +406,23 @@ pub fn batch(
         if fatal.lock().unwrap().is_some() {
             return None;
         }
-        let raw = not_ready.is_empty().then(|| match parse_ref(&pr.url, "") {
-            Ok((owner, name, number)) => fetch_diff(&owner, &name, number),
-            Err(e) => DiffFetch::Failed(e),
-        });
-        let line = match evaluate(pr, not_ready, raw, rules, &ask, source) {
-            Ok(line) => line,
-            Err(e) => {
-                stop(e);
-                return None;
+        let known = risks
+            .get(&head_key(&pr.url, &pr.head))
+            .filter(|_| !not_ready.is_empty());
+        let line = match known {
+            Some(known) => carried(pr, not_ready, known, rules, source),
+            None => {
+                let raw = match parse_ref(&pr.url, "") {
+                    Ok((owner, name, number)) => fetch_diff(&owner, &name, number),
+                    Err(e) => DiffFetch::Failed(e),
+                };
+                match evaluate(pr, not_ready, Some(raw), rules, &ask, source) {
+                    Ok(line) => line,
+                    Err(e) => {
+                        stop(e);
+                        return None;
+                    }
+                }
             }
         };
         let written = crate::to_json(&line).and_then(|text| {
@@ -471,7 +538,7 @@ new file mode 100644
     }
 
     #[test]
-    fn the_judge_is_not_asked_when_a_rule_or_readiness_already_decides() {
+    fn the_judge_is_not_asked_when_a_rule_already_decides() {
         let calls = Cell::new(0);
         let ask = |j: &Judge, d: &str| {
             calls.set(calls.get() + 1);
@@ -483,13 +550,60 @@ new file mode 100644
             (line.verdict, line.topics.clone()),
             (Verdict::NeedsHuman, vec!["schema".to_string()])
         );
-        let line = run(&["ci-pending"], None, &r, &ask);
-        assert_eq!(line.verdict, Verdict::NotReady);
+        let line = run(
+            &["ci-red"],
+            Some(DiffFetch::Text(SCHEMA_DIFF.into())),
+            &r,
+            &ask,
+        );
+        assert_eq!(line.risk, Some(vec!["topic-hit".to_string()]));
         let big = format!("{DIFF}{}", "+x\n".repeat(400));
         let line = run(&[], Some(DiffFetch::Text(big)), &r, &ask);
         assert_eq!(line.reasons, vec!["diff-too-large"]);
         assert_eq!(calls.get(), 0);
         assert!(line.model.is_none());
+    }
+
+    #[test]
+    fn a_not_ready_change_is_read_and_stays_not_ready() {
+        let r = rules(true);
+        let diff = || Some(DiffFetch::Text(DIFF.into()));
+        let line = run(&["ci-red"], diff(), &r, &answer(true));
+        assert_eq!(line.verdict, Verdict::NotReady);
+        assert_eq!(line.reasons, vec!["ci-red"]);
+        assert_eq!(line.risk, Some(vec!["judge:pricing".to_string()]));
+        assert_eq!(line.model.as_deref(), Some("vendor.small"));
+        let line = run(&["ci-red"], diff(), &r, &answer(false));
+        assert_eq!(line.risk, Some(vec![]));
+        // A ready line has no risk of its own: its reasons already say it.
+        assert_eq!(run(&[], diff(), &r, &answer(true)).risk, None);
+    }
+
+    #[test]
+    fn a_later_not_ready_line_carries_the_risk_of_the_same_head() {
+        let line = run(
+            &["ci-red"],
+            Some(DiffFetch::Text(SCHEMA_DIFF.into())),
+            &rules(true),
+            &answer(false),
+        );
+        let log = read_log(&serde_json::to_string(&line).unwrap());
+        let p = pr();
+        let known = &read_risks(&log)[&head_key(&p.url, &p.head)];
+        let next = carried(&p, &["open-threads"], known, &rules(true), "run");
+        assert_eq!(next.reasons, vec!["open-threads"]);
+        assert_eq!(next.risk, Some(vec!["topic-hit".to_string()]));
+        assert_eq!(next.topics, vec!["schema".to_string()]);
+        assert!(next.model.is_none());
+        let n = notes(&read_log(&serde_json::to_string(&next).unwrap()));
+        assert_eq!(n[&head_key(&p.url, &p.head)].risk, next.risk);
+    }
+
+    #[test]
+    fn a_not_ready_line_without_a_read_diff_is_read_once_more() {
+        let old = r#"{"url":"https://github.com/acme/shop/pull/12","head":"abc123","verdict":"not-ready","reasons":["ci-red"]}"#;
+        let s = seen(&read_log(old));
+        assert!(!already_judged(&s, &pr(), &["ci-red"]));
     }
 
     #[test]
@@ -556,6 +670,7 @@ new file mode 100644
                 "outputTokens",
                 "reasons",
                 "repo",
+                "risk",
                 "rules",
                 "source",
                 "time",
@@ -598,6 +713,8 @@ new file mode 100644
             head: head.into(),
             verdict: verdict.into(),
             reasons: reasons.iter().map(|r| r.to_string()).collect(),
+            risk: None,
+            topics: Vec::new(),
         };
         let n = notes(&[
             line("a", "not-ready", &["ci-red"]),
@@ -622,6 +739,7 @@ new file mode 100644
             Note {
                 verdict: "needs-human".into(),
                 reasons: vec!["topic-hit".into()],
+                risk: None,
             },
         );
         annotate(&mut items, &n);
@@ -640,7 +758,12 @@ new file mode 100644
 
     #[test]
     fn a_not_ready_head_is_checked_again_once_its_blockers_change() {
-        let line = run(&["ci-pending"], None, &rules(true), &answer(false));
+        let line = run(
+            &["ci-pending"],
+            Some(DiffFetch::Text(DIFF.into())),
+            &rules(true),
+            &answer(false),
+        );
         let s = seen(&read_log(&serde_json::to_string(&line).unwrap()));
         let p = pr();
         assert!(already_judged(&s, &p, &["ci-pending"]));

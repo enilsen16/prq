@@ -56,13 +56,16 @@ shadow approver (GitHub only, records what it would approve, never writes to Git
   judge --diff-file F  ask the judge about one diff file, without GitHub
 
   Steps per PR: readiness from GitHub, watch topics from the diff, then one model call
-  only when nothing else already needs a person. The verdict is plain code:
+  only when no rule already needs a person. The verdict is plain code:
     not-ready      draft, conflicts, mergeable-unknown, ci-red, ci-pending,
                    changes-requested (at head), open-threads
     needs-human    topic-hit, judge:<key> (a question answered true), judge-failed,
                    judge-off, judge-skipped, diff-too-large, diff-unreadable, no-files,
                    files-incomplete
     would-approve  none of the above
+  A not-ready PR is read too. Its line keeps the blockers as reasons and adds risk: the
+  needs-human codes that wait behind them, or [] when there are none. The diff of one
+  head is read once, and later not-ready lines for that head carry the risk over.
   The judge is set in the watch file ([judge] and [[question]], see watch.example.toml).
   It reads its key from AWS_BEARER_TOKEN_BEDROCK.
 
@@ -151,6 +154,7 @@ output
                    it is slow to compute, so `list` and `next` leave it out
   item.lastReviewedSha, item.compare   set on re-review: review only that diff
   item.shadow      {verdict, reasons} from the shadow log, when it has a line for this head
+                   plus risk on a not-ready head whose diff was read ([] means only the blockers)
   item.stackBelow  the number of your open PR this one is stacked on (its base is that PR's branch)
   item.stackBottom the lowest PR of the stack, on every PR in a stack of two or more
   item.waitingHours, item.nudgeTo, item.nudgeDue   on your own PRs. nudgeDue: waiting on a
