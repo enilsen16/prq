@@ -1,7 +1,7 @@
 //! The shadow approver: works out what it would do with each pull request and
 //! writes that down. It never acts on GitHub.
 
-use crate::classify::{self, Pr};
+use crate::classify::{self, Forge, Pr};
 use crate::diff;
 use crate::github::{fetch_diff, parse_ref, DiffFetch};
 use crate::judge::{Answers, Asked, Judge};
@@ -416,9 +416,15 @@ pub fn batch(
         let line = match known {
             Some(known) => carried(pr, not_ready, known, rules, source),
             None => {
-                let raw = match parse_ref(&pr.url, "") {
-                    Ok((owner, name, number)) => fetch_diff(&owner, &name, number),
-                    Err(e) => DiffFetch::Failed(e),
+                let raw = match pr.forge {
+                    Forge::Github => match parse_ref(&pr.url, "") {
+                        Ok((owner, name, number)) => fetch_diff(&owner, &name, number),
+                        Err(e) => DiffFetch::Failed(e),
+                    },
+                    Forge::Bitbucket => match crate::bitbucket::parse_ref(&pr.url) {
+                        Ok(r) => crate::bitbucket::fetch_diff(&r),
+                        Err(e) => DiffFetch::Failed(e),
+                    },
                 };
                 match evaluate(pr, not_ready, Some(raw), rules, &ask, source) {
                     Ok(line) => line,

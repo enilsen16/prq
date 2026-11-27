@@ -130,6 +130,7 @@ output
   review objects, so a review is a person's latest approval, change request or comment, and
   its commit is the head at that moment, read from the history.
   watch --since does not cover Bitbucket, whose listing has no merge date.
+  run --once covers Bitbucket too. shadow replay and shadow report do not, for the same reason.
   describe  {forge, repo, number, title, author, url, head, files, additions, deletions,
              split, areas, symbols, testsAdded, claim, topics, watch}
             symbols: {added, removed, changed, edited, more}   changed: the declaration line
@@ -785,7 +786,7 @@ fn run() -> Result<(), String> {
     let bb_team = bitbucket::parse_team(&bb_team);
     // GitHub is scanned when it is set up. With only Bitbucket set up, it is left out.
     let github_on = !org.is_empty() && !team.is_empty();
-    let github_only = matches!(cmd.as_str(), "run" | "shadow" | "stats");
+    let github_only = matches!(cmd.as_str(), "shadow" | "stats");
     let bitbucket_only = !bb_repos.is_empty() && !github_only && org.is_empty() && team.is_empty();
     if !github_on && !bitbucket_only {
         return Err("set --org and --team, or PRQ_ORG and PRQ_TEAM".into());
@@ -831,30 +832,47 @@ fn run() -> Result<(), String> {
     if cmd == "run" {
         let rules = load_rules(watch_file)?;
         let log = shadow::log_path(log);
-        // A head whose checks are still running gets judged on a later run, once they finish.
-        let (found, mut w) = search_authors(
-            &org,
-            &repos,
-            &peer_searches(&format!("{open} draft:false")),
-            HEAD_FIELDS,
-            usize::MAX,
-        )?;
-        warnings.append(&mut w);
-        // The search already says where each head is. A head with a final verdict
-        // in the log has nothing left to read, so its details are not fetched.
         let settled = shadow::settled(&log)?;
-        let (done, open): (Vec<_>, Vec<_>) = found
-            .into_iter()
-            .filter(|f| classify::ci_finished(&f.ci))
-            .partition(|f| settled.contains(&shadow::head_key(&f.url, &f.head)));
-        let prs: Vec<Pr> = fetch_prs(&open)?
-            .into_iter()
-            .filter(|p| classify::ci_finished(&p.ci))
-            .collect();
+        let mut prs: Vec<Pr> = Vec::new();
+        let mut done = 0;
+        if github_on {
+            // A head whose checks are still running gets judged on a later run, once they finish.
+            let (found, mut w) = search_authors(
+                &org,
+                &repos,
+                &peer_searches(&format!("{open} draft:false")),
+                HEAD_FIELDS,
+                usize::MAX,
+            )?;
+            warnings.append(&mut w);
+            // The search already says where each head is. A head with a final verdict
+            // in the log has nothing left to read, so its details are not fetched.
+            let (seen, open): (Vec<_>, Vec<_>) = found
+                .into_iter()
+                .filter(|f| classify::ci_finished(&f.ci))
+                .partition(|f| settled.contains(&shadow::head_key(&f.url, &f.head)));
+            done += seen.len();
+            prs.extend(fetch_prs(&open)?);
+        }
+        if !bb_repos.is_empty() {
+            let (id, _) = bitbucket::viewer()?;
+            let peers: Vec<String> = bb_team.iter().filter(|t| **t != id).cloned().collect();
+            // The listing gives the head, so a settled head is left out before its details are read.
+            let (seen, open): (Vec<_>, Vec<_>) = bitbucket::list_open(&bb_repos)?
+                .into_iter()
+                .filter(|l| bitbucket::ready_peer(&l.pr, &peers))
+                .partition(|l| {
+                    let pr = bitbucket::light(&l.workspace, &l.repo, l.pr.clone());
+                    settled.contains(&shadow::head_key(&pr.url, &pr.head))
+                });
+            done += seen.len();
+            prs.extend(bitbucket::fetch_details(open)?);
+        }
+        prs.retain(|p| classify::ci_finished(&p.ci));
         print_warnings(&warnings);
         let mut summary = shadow::batch(prs, &rules, true, &log, "run")?;
-        summary.checked += done.len();
-        summary.skipped += done.len();
+        summary.checked += done;
+        summary.skipped += done;
         println!("{}", to_json(&summary)?);
         return Ok(());
     }

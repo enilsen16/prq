@@ -404,6 +404,8 @@ fn parse_answer(reply: &Reply, keys: &[&str]) -> Result<Answers, String> {
 #[derive(Deserialize)]
 struct RawAnswer {
     evidence: Vec<String>,
+    /// For a person to read. A missing one does not void the answers.
+    #[serde(default)]
     summary: String,
     #[serde(flatten)]
     flags: serde_json::Map<String, Value>,
@@ -484,6 +486,17 @@ mod tests {
         let mut config = judge().config;
         config.asks = 0;
         assert!(Judge::new(config, judge().questions).is_err());
+    }
+
+    #[test]
+    fn an_answer_without_a_summary_still_counts() {
+        let a = parse_answer(
+            &reply(r#"{"money": false, "inventory": true, "evidence": ["inventory: a: b"]}"#),
+            &["money", "inventory"],
+        )
+        .unwrap();
+        assert_eq!(a.flags[1], ("inventory".to_string(), true));
+        assert_eq!(a.summary, "");
     }
 
     const VALID: &str = r#"{"money": true, "inventory": false, "evidence": ["money: shop/price.go: doubles the price"], "summary": "Prices double."}"#;
