@@ -855,18 +855,28 @@ fn run() -> Result<(), String> {
             prs.extend(fetch_prs(&open)?);
         }
         if !bb_repos.is_empty() {
-            let (id, _) = bitbucket::viewer()?;
-            let peers: Vec<String> = bb_team.iter().filter(|t| **t != id).cloned().collect();
-            // The listing gives the head, so a settled head is left out before its details are read.
-            let (seen, open): (Vec<_>, Vec<_>) = bitbucket::list_open(&bb_repos)?
-                .into_iter()
-                .filter(|l| bitbucket::ready_peer(&l.pr, &peers))
-                .partition(|l| {
-                    let pr = bitbucket::light(&l.workspace, &l.repo, l.pr.clone());
-                    settled.contains(&shadow::head_key(&pr.url, &pr.head))
-                });
-            done += seen.len();
-            prs.extend(bitbucket::fetch_details(open)?);
+            // A Bitbucket failure must not stop the GitHub pull requests from being judged.
+            let read = || -> Result<(usize, Vec<Pr>), String> {
+                let (id, _) = bitbucket::viewer()?;
+                let peers: Vec<String> = bb_team.iter().filter(|t| **t != id).cloned().collect();
+                // The listing gives the head, so a settled head is left out before its details are read.
+                let (seen, open): (Vec<_>, Vec<_>) = bitbucket::list_open(&bb_repos)?
+                    .into_iter()
+                    .filter(|l| bitbucket::ready_peer(&l.pr, &peers))
+                    .partition(|l| {
+                        let pr = bitbucket::light(&l.workspace, &l.repo, l.pr.clone());
+                        settled.contains(&shadow::head_key(&pr.url, &pr.head))
+                    });
+                Ok((seen.len(), bitbucket::fetch_details(open)?))
+            };
+            match read() {
+                Ok((seen, found)) => {
+                    done += seen;
+                    prs.extend(found);
+                }
+                Err(e) if github_on => warnings.push(format!("Bitbucket was not read: {e}")),
+                Err(e) => return Err(e),
+            }
         }
         prs.retain(|p| classify::ci_finished(&p.ci));
         print_warnings(&warnings);
