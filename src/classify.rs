@@ -201,6 +201,8 @@ pub fn last_reply(p: &Pr, me: &str) -> Option<i64> {
 pub struct Seen {
     pub commit: String,
     pub at: String,
+    /// True when it comes from the viewer's notes and nothing was posted for it.
+    pub local: bool,
 }
 
 /// The viewer's last review of the PR: the later of their latest posted review
@@ -214,10 +216,12 @@ pub fn last_review(p: &Pr, me: &str) -> Option<Seen> {
         .map(|r| Seen {
             commit: r.commit.clone(),
             at: r.submitted_at.clone(),
+            local: false,
         });
     let local = p.notes.last_reviewed_sha.as_ref().map(|sha| Seen {
         commit: sha.clone(),
         at: p.notes.last_reviewed_at.clone().unwrap_or_default(),
+        local: true,
     });
     match (posted, local) {
         (Some(g), Some(l)) => {
@@ -507,6 +511,12 @@ pub fn classify(pr: Pr, me: &str) -> Item {
             Some(_) if pr.ci != "SUCCESS" => {
                 (Turn::WaitAuthor, "ci-pending", "CI not green yet".into())
             }
+            // Other people cannot see a local review, so the reason says which one it was.
+            Some(r) if r.local => (
+                Turn::Approve,
+                "reviewed-at-head",
+                "your local review is at head, nothing was posted for it".into(),
+            ),
             Some(_) => (
                 Turn::Approve,
                 "reviewed-at-head",
@@ -787,7 +797,12 @@ mod tests {
     fn a_local_review_at_head_counts_when_nothing_was_posted() {
         let mut p = pr("peer");
         noted(&mut p, HEAD, "2026-11-20T10:00:00Z");
-        assert_eq!(turn(p), Turn::Approve);
+        let item = classify(p, ME);
+        assert_eq!(item.turn, Turn::Approve);
+        assert!(item.reason.contains("local"), "{}", item.reason);
+        let mut p = pr("peer");
+        p.reviews = vec![posted(HEAD, "2026-11-20T10:00:00Z", "COMMENTED")];
+        assert_eq!(classify(p, ME).reason, "your review is at head");
     }
 
     #[test]
