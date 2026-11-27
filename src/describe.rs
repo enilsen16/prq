@@ -77,7 +77,7 @@ fn declaration() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:func|fn|defp?|defmacrop?|function|class|interface|struct|enum|trait|type)\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)",
+            r"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:(?:public|private|protected|static|final|abstract)\s+)*(?:async\s+)?(?:func|fun|fn|defp?|defmacrop?|function|class|interface|struct|enum|trait|type)\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)",
         )
         .expect("declaration pattern")
     })
@@ -312,6 +312,18 @@ diff --git a/README.md b/README.md
         let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
         let d = describe("fix: check the items", &files, &rules);
         assert_eq!(names(&d.symbols.edited), vec!["total"]);
+    }
+
+    #[test]
+    fn a_method_with_visibility_words_is_a_declaration() {
+        for line in [
+            "    public function refuse(Listing $l): bool",
+            "    private static function total(array $items)",
+            "    protected fun total(items: List<Item>): Int {",
+        ] {
+            assert!(is_declaration(line), "{line}");
+        }
+        assert!(!is_declaration("    public $total = 0;"));
     }
 
     #[test]
