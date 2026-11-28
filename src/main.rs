@@ -132,9 +132,11 @@ output
   watch --since does not cover Bitbucket, whose listing has no merge date.
   run --once covers Bitbucket too. shadow replay and shadow report do not, for the same reason.
   describe  {forge, repo, number, title, author, url, head, files, additions, deletions,
-             split, areas, symbols, testsAdded, claim, topics, watch}
+             split, areas, symbols, testsAdded, testsEdited, claim, topics, watch}
             symbols: {added, removed, changed, edited, more}   changed: the declaration line
-            itself changed. edited: only lines inside it changed, comments not counted.
+            itself changed, with before and after when one line of each declares the name.
+            edited: only lines inside it changed, comments not counted.
+            testsAdded, testsEdited: test names, or titles such as it('...'), without helpers.
   watch     {\"checked\": n, \"items\": [{forge, repo, number, title, author, url, additions,
              deletions, topics}]}   topics: [{name, files, evidence: [{file, line?}]}]
   run, shadow replay

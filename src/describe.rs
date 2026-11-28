@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 /// Each symbol list stops here, so one huge change cannot flood the output.
 const MAX_SYMBOLS: usize = 20;
 const MAX_TESTS: usize = 30;
+const MAX_LINE: usize = 160;
 
 #[derive(Debug, Default, Serialize, PartialEq)]
 pub struct Split {
@@ -33,6 +34,11 @@ pub struct Area {
 pub struct Symbol {
     pub name: String,
     pub file: String,
+    /// The old and new declaration line, when one line of each declares the name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, PartialEq)]
@@ -67,6 +73,8 @@ pub struct Description {
     pub areas: Vec<Area>,
     pub symbols: Symbols,
     pub tests_added: Vec<String>,
+    /// Tests declared on an unchanged line, with changed lines inside them.
+    pub tests_edited: Vec<String>,
     pub claim: Claim,
     pub topics: Vec<TopicHit>,
     /// True when at least one watch topic hit.
@@ -77,22 +85,90 @@ fn declaration() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:(?:public|private|protected|static|final|abstract)\s+)*(?:async\s+)?(?:func|fun|fn|defp?|defmacrop?|function|class|interface|struct|enum|trait|type)\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)",
+            r"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:(?:public|private|protected|static|final|abstract)\s+)*(?:async\s+)?(?:func|fun|fn|defp?|defmacrop?|function|class|interface|struct|enum|trait|type)\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*[?!]?)",
         )
         .expect("declaration pattern")
     })
 }
 
-/// True for a line that declares a function or type, at any indent.
+/// A top-level binding. Only column 0 counts, so locals inside a function do not.
+fn binding() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:const|var|let|static)\s+(?:mut\s+)?([A-Za-z_$][A-Za-z0-9_$]*)",
+        )
+        .expect("binding pattern")
+    })
+}
+
+/// A test named by a string, as in `it('...')` or `test "..." do`.
+fn test_title() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"^\s*(?:it|test)(?:\.[a-z]+)*\s*\(?\s*(?:'([^']+)'|"([^"]+)"|`([^`]+)`)"#)
+            .expect("test title pattern")
+    })
+}
+
+fn name_on(line: &str) -> Option<String> {
+    declaration()
+        .captures(line)
+        .or_else(|| binding().captures(line))
+        .map(|c| c[1].to_string())
+}
+
+fn title_on(line: &str) -> Option<String> {
+    let c = test_title().captures(line)?;
+    let m = c.get(1).or(c.get(2)).or(c.get(3))?;
+    Some(m.as_str().to_string())
+}
+
+/// The tests a test file's lines declare. Helpers are left out where the language
+/// marks a test: a name prefix in Go, a string title in the script languages.
+fn tests_in(path: &str, lines: &[String]) -> Vec<String> {
+    let ext = path.rsplit('.').next().unwrap_or("");
+    let titled = matches!(
+        ext,
+        "exs" | "ex" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "rb"
+    );
+    let mut names: Vec<String> = Vec::new();
+    for line in lines {
+        let name = title_on(line).or_else(|| {
+            let name = name_on(line)?;
+            let go_test = ["Test", "Benchmark", "Fuzz", "Example"]
+                .iter()
+                .any(|p| name.starts_with(p));
+            (!titled && (ext != "go" || go_test)).then_some(name)
+        });
+        if let Some(name) = name {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// The one line among `lines` that declares `name`, cut to a readable length.
+fn line_of(name: &str, lines: &[String]) -> Option<String> {
+    let mut hits = lines.iter().filter(|l| name_on(l).as_deref() == Some(name));
+    let line = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    Some(line.trim().chars().take(MAX_LINE).collect())
+}
+
+/// True for a line that declares a function, a type or a titled test, at any indent.
 pub fn is_declaration(line: &str) -> bool {
-    declaration().is_match(line)
+    declaration().is_match(line) || test_title().is_match(line)
 }
 
 fn declared(lines: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for line in lines {
-        if let Some(c) = declaration().captures(line) {
-            let name = c[1].to_string();
+        if let Some(name) = name_on(line) {
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -118,8 +194,9 @@ pub fn ticket(title: &str) -> Option<String> {
 fn claim(title: &str) -> Claim {
     static KIND: OnceLock<Regex> = OnceLock::new();
     static TICKET: OnceLock<Regex> = OnceLock::new();
-    let kind =
-        KIND.get_or_init(|| Regex::new(r"^\s*([a-z]+)(?:\([^)]*\))?!?:").expect("type pattern"));
+    let kind = KIND.get_or_init(|| {
+        Regex::new(r"^\s*(?:\[[^\]]*\]\s*)*([a-z]+)(?:\([^)]*\))?!?:").expect("type pattern")
+    });
     let ticket =
         TICKET.get_or_init(|| Regex::new(r"\b[A-Z][A-Z0-9]+-\d+\b").expect("ticket pattern"));
     Claim {
@@ -133,7 +210,7 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
     let mut areas: BTreeMap<String, Area> = BTreeMap::new();
     let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
     let mut edited = Vec::new();
-    let mut tests_added = Vec::new();
+    let (mut tests_added, mut tests_edited) = (Vec::new(), Vec::new());
 
     for f in files {
         let lines = f.added.len() + f.removed.len();
@@ -160,11 +237,26 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
         let symbol = |name: &String| Symbol {
             name: name.clone(),
             file: f.path.clone(),
+            before: None,
+            after: None,
+        };
+        let rewritten = |name: &String| Symbol {
+            before: line_of(name, &f.removed),
+            after: line_of(name, &f.added),
+            ..symbol(name)
         };
         match kind {
-            "test" => tests_added.extend(new.iter().filter(|n| !old.contains(n)).cloned()),
+            "test" => {
+                let (new, old) = (tests_in(&f.path, &f.added), tests_in(&f.path, &f.removed));
+                tests_edited.extend(
+                    tests_in(&f.path, &f.scopes)
+                        .into_iter()
+                        .filter(|n| !new.contains(n) && !old.contains(n)),
+                );
+                tests_added.extend(new.into_iter().filter(|n| !old.contains(n)));
+            }
             "code" => {
-                changed.extend(new.iter().filter(|n| old.contains(n)).map(symbol));
+                changed.extend(new.iter().filter(|n| old.contains(n)).map(rewritten));
                 added.extend(new.iter().filter(|n| !old.contains(n)).map(symbol));
                 removed.extend(old.iter().filter(|n| !new.contains(n)).map(symbol));
                 edited.extend(
@@ -188,6 +280,7 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
         list.truncate(MAX_SYMBOLS);
     }
     tests_added.truncate(MAX_TESTS);
+    tests_edited.truncate(MAX_TESTS);
     let topics = rules.hits(files);
 
     Description {
@@ -204,6 +297,7 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
             more,
         },
         tests_added,
+        tests_edited,
         claim: claim(title),
         watch: !topics.is_empty(),
         topics,
@@ -253,6 +347,11 @@ diff --git a/README.md b/README.md
     fn described(title: &str) -> Description {
         let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
         describe(title, &diff::parse(DIFF), &rules)
+    }
+
+    fn from(diff: &str) -> Description {
+        let rules = Rules::from_toml(DEFAULT_CONFIG).unwrap();
+        describe("fix: a change", &diff::parse(diff), &rules)
     }
 
     fn names(list: &[Symbol]) -> Vec<&str> {
@@ -377,5 +476,67 @@ diff --git a/README.md b/README.md
         let d = describe("test: cover add", &files, &rules);
         assert!(d.areas[0].tests_only);
         assert!(!d.watch);
+    }
+
+    #[test]
+    fn a_changed_top_level_binding_carries_both_lines() {
+        let d = from("diff --git a/offer/limits.go b/offer/limits.go\n@@ -9,3 +9,3 @@ func Floor() int {\n // floor\n-var wireFloor = money.New(1_000_000)\n+var wireFloor = money.New(100_000)\n",
+        );
+        assert!(d.symbols.edited.is_empty());
+        let c = &d.symbols.changed[0];
+        assert_eq!(c.name, "wireFloor");
+        assert_eq!(
+            c.before.as_deref(),
+            Some("var wireFloor = money.New(1_000_000)")
+        );
+        assert_eq!(
+            c.after.as_deref(),
+            Some("var wireFloor = money.New(100_000)")
+        );
+    }
+
+    #[test]
+    fn a_local_binding_is_not_a_symbol() {
+        let d = from(
+            "diff --git a/a.ts b/a.ts\n@@ -1,2 +1,2 @@\n-  const total = 1;\n+  const total = 2;\n",
+        );
+        assert!(d.symbols.changed.is_empty());
+    }
+
+    #[test]
+    fn titled_tests_are_named_and_helpers_are_not() {
+        let d = from("diff --git a/test/pay_test.exs b/test/pay_test.exs\n@@ -1,2 +1,6 @@\n+  defp won_unit!(shop) do\n+  end\n+  test \"prices the unit at its bid\", %{shop: shop} do\n+  end\ndiff --git a/src/a.test.ts b/src/a.test.ts\n@@ -1,2 +1,4 @@\n+    it('hands the sink only new products', async () => {\n+    });\n",
+        );
+        assert_eq!(
+            d.tests_added,
+            vec![
+                "prices the unit at its bid",
+                "hands the sink only new products"
+            ]
+        );
+    }
+
+    #[test]
+    fn go_helpers_in_a_test_file_are_not_tests() {
+        let d = from("diff --git a/a_test.go b/a_test.go\n@@ -1,2 +1,6 @@\n+func request() *Req {\n+}\n+func TestClear(t *testing.T) {\n+}\n@@ -40,3 +44,3 @@ func TestOld(t *testing.T) {\n-\twant := 1\n+\twant := 2\n",
+        );
+        assert_eq!(d.tests_added, vec!["TestClear"]);
+        assert_eq!(d.tests_edited, vec!["TestOld"]);
+    }
+
+    #[test]
+    fn the_type_is_read_after_a_leading_tag() {
+        assert_eq!(
+            claim("[stack 2/3] refactor(pay): split").kind.as_deref(),
+            Some("refactor")
+        );
+    }
+
+    #[test]
+    fn a_predicate_keeps_its_mark() {
+        let d = from(
+            "diff --git a/lib/a.ex b/lib/a.ex\n@@ -1,2 +1,4 @@\n+  def enabled?(user) do\n+  end\n",
+        );
+        assert_eq!(d.symbols.added[0].name, "enabled?");
     }
 }

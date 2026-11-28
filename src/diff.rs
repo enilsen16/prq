@@ -54,6 +54,9 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
             note_scope(file, &scope, text);
             file.added.push(text.to_string());
         } else if let Some(text) = line.strip_prefix('-') {
+            if opens_scope(text) {
+                scope = Some(text.to_string());
+            }
             note_scope(file, &scope, text);
             file.removed.push(text.to_string());
         } else if let Some(text) = line.strip_prefix(' ') {
