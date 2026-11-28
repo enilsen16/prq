@@ -14,6 +14,15 @@
 # How many leading directories name an "area" in `prq describe`.
 area_depth = 2
 
+# `prq run` holds its final verdict until a person other than the author has
+# reviewed, and then until this many hours pass with no commit and no review.
+# Until then the line is not-ready with no-review or not-quiet. 0 turns it off.
+wait_hours = 0
+
+# Lines your pull request template asks the author to answer. `prq describe` skips
+# them when it takes its summary from the description. Case and markdown are ignored.
+template_prompts = ["Describe your changes"]
+
 [[topic]]
 name = "schema"
 paths = ['(^|/)migrations?/', '(^|/)schema\.(sql|prisma|rb)$']

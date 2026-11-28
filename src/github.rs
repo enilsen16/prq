@@ -131,6 +131,7 @@ struct Node {
     number: u64,
     title: String,
     url: String,
+    state: String,
     is_draft: bool,
     additions: u64,
     deletions: u64,
@@ -517,9 +518,9 @@ pub fn parse_ref(r: &str, org: &str) -> Result<(String, String, u64), String> {
     }
 }
 
-pub fn fetch_one(owner: &str, repo: &str, number: u64) -> Result<Pr, String> {
+fn fetch_node(owner: &str, repo: &str, number: u64) -> Result<Node, String> {
     let query = format!(
-        "query=query($o:String!,$r:String!,$n:Int!){{repository(owner:$o,name:$r){{pullRequest(number:$n){{{FIELDS} {MERGE_STATE_FIELD}}}}}}}"
+        "query=query($o:String!,$r:String!,$n:Int!){{repository(owner:$o,name:$r){{pullRequest(number:$n){{state {FIELDS} {MERGE_STATE_FIELD}}}}}}}"
     );
     let (o, r, n) = (
         format!("o={owner}"),
@@ -529,8 +530,38 @@ pub fn fetch_one(owner: &str, repo: &str, number: u64) -> Result<Pr, String> {
     graphql::<RepoQuery>(&["-f", &query, "-f", &o, "-f", &r, "-F", &n])?
         .repository
         .and_then(|d| d.pull_request)
-        .map(Node::into_pr)
         .ok_or_else(|| format!("{owner}/{repo}#{number} not found"))
+}
+
+pub fn fetch_one(owner: &str, repo: &str, number: u64) -> Result<Pr, String> {
+    fetch_node(owner, repo, number).map(Node::into_pr)
+}
+
+/// Why a PR that is not open cannot be listed, or Ok when it can.
+fn require_open(owner: &str, repo: &str, number: u64, state: &str) -> Result<(), String> {
+    match state {
+        "OPEN" => Ok(()),
+        other => Err(format!(
+            "{owner}/{repo}#{number} is {}, not open",
+            other.to_lowercase()
+        )),
+    }
+}
+
+/// An open PR that the caller named, whoever wrote it. A closed or merged one is an error.
+pub fn fetch_named(owner: &str, repo: &str, number: u64) -> Result<Pr, String> {
+    let node = fetch_node(owner, repo, number)?;
+    require_open(owner, repo, number, &node.state)?;
+    Ok(node.into_pr())
+}
+
+/// The description a PR author wrote, as markdown.
+pub fn fetch_body(owner: &str, repo: &str, number: u64) -> Result<String, String> {
+    let n = number.to_string();
+    let slug = format!("{owner}/{repo}");
+    gh(&[
+        "pr", "view", &n, "-R", &slug, "--json", "body", "-q", ".body",
+    ])
 }
 
 /// What fetching one pull request diff gave.
@@ -1125,7 +1156,7 @@ mod fetch_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{http_status, parse_ref, DiffFetch};
+    use super::{http_status, parse_ref, require_open, DiffFetch};
 
     #[test]
     fn a_diff_fetch_sorts_the_gh_failure_once() {
@@ -1155,6 +1186,19 @@ mod tests {
         assert_eq!(http_status("HTTP 406: Sorry, the diff exceeded"), Some(406));
         assert_eq!(http_status("cannot run gh: not found"), None);
         assert_eq!(http_status("HTTP 4"), None);
+    }
+
+    #[test]
+    fn only_an_open_pr_can_be_listed_by_name() {
+        assert_eq!(require_open("o", "r", 7, "OPEN"), Ok(()));
+        assert_eq!(
+            require_open("o", "r", 7, "MERGED"),
+            Err("o/r#7 is merged, not open".into())
+        );
+        assert_eq!(
+            require_open("o", "r", 7, "CLOSED"),
+            Err("o/r#7 is closed, not open".into())
+        );
     }
 
     #[test]

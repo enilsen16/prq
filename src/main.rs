@@ -12,6 +12,7 @@ mod report;
 mod searchable;
 mod shadow;
 mod stats;
+mod summary;
 mod time;
 mod units;
 mod verdict;
@@ -19,10 +20,11 @@ mod watch;
 
 use classify::{classify, Forge, Item, Pr, Turn};
 use github::{
-    fetch_diff, fetch_extras, fetch_one, fetch_prs, fetch_stats, gh, parse_ref, search_authors,
-    team_members, DiffFetch, HEAD_FIELDS, ID_FIELDS,
+    fetch_body, fetch_diff, fetch_extras, fetch_named, fetch_one, fetch_prs, fetch_stats, gh,
+    parse_ref, search_authors, team_members, DiffFetch, HEAD_FIELDS, ID_FIELDS,
 };
 use serde::Serialize;
+use std::collections::HashSet;
 
 const USAGE: &str = "usage: prq <command> [flags]
 
@@ -35,7 +37,8 @@ commands
   pr <ref>             one PR: a URL, owner/repo#123, or repo#123 with --org. A Bitbucket
                        PR is a URL (https://bitbucket.org/ws/repo/pull-requests/1) or bb:ws/repo#1
   describe <ref>       what one PR changes, read from its diff: areas, symbols, tests,
-                       the split of code and tests, and the watch topics it hits
+                       the split of code and tests, and the watch topics it hits, with
+                       a summary taken from the PR body
   watch                the team's PRs that hit a watch topic. Open PRs by default,
                        or merged ones with --since
   stats                numbers for the team's PRs merged since a date: hours to first
@@ -63,7 +66,8 @@ shadow approver (GitHub only, records what it would approve, never writes to Git
   Steps per PR: readiness from GitHub, watch topics from the diff, then one model call
   only when no rule already needs a person. The verdict is plain code:
     not-ready      draft, conflicts, mergeable-unknown, ci-red, ci-pending,
-                   changes-requested (at head), open-threads
+                   changes-requested (at head), open-threads, and with wait_hours
+                   set: no-review, not-quiet
     needs-human    topic-hit, judge:<key> (a question answered true), judge-failed,
                    judge-off, judge-skipped, diff-too-large, diff-unreadable, no-files,
                    files-incomplete
@@ -97,7 +101,10 @@ flags
   --round-cap N        item.queue becomes capped for a PR the viewer has reviewed N times
                        whose head moved. 0 turns the cap off (env PRQ_ROUND_CAP)
   --named a,b          PRs to treat as asked for: a URL, owner/repo#123 or repo#123.
-                       A named PR is never capped, and shows item.requested
+                       A named PR is never capped, and shows item.requested. list and next
+                       include it whoever its author is, even outside --team. One that is
+                       closed, merged or missing becomes a warning. run judges it too,
+                       so list shows a shadow verdict for it. GitHub only
   --large N            item.large marks a first review of more than N changed lines, default 1500
   --claim-hours N      a claim in the notes older than this is abandoned, default 3
   --nudge-hours N      a PR of yours must wait this long on reviewers before item.nudgeDue, default 0
@@ -131,10 +138,15 @@ output
   its commit is the head at that moment, read from the history.
   watch --since does not cover Bitbucket, whose listing has no merge date.
   run --once covers Bitbucket too. shadow replay and shadow report do not, for the same reason.
-  describe  {forge, repo, number, title, author, url, head, files, additions, deletions,
+  describe  {forge, repo, number, title, author, url, head, summary, files, additions, deletions,
              split, areas, symbols, testsAdded, testsEdited, claim, topics, watch}
+            summary: the first real paragraph of the PR body (the description on Bitbucket),
+            one or two sentences of at most 300 characters, links cut to their text. Headings,
+            template prompts, stack notes and checklists are skipped. null when the body has
+            nothing else, or cannot be read (a warning goes to stderr).
             symbols: {added, removed, changed, edited, more}   changed: the declaration line
-            itself changed, with before and after when one line of each declares the name.
+            itself changed, with before and after on the first six when one line of each
+            declares the name.
             edited: only lines inside it changed, comments not counted.
             testsAdded, testsEdited: test names, or titles such as it('...'), without helpers.
   watch     {\"checked\": n, \"items\": [{forge, repo, number, title, author, url, additions,
@@ -352,6 +364,8 @@ struct Described<'a> {
     author: &'a str,
     url: &'a str,
     head: &'a str,
+    /// The first real paragraph of the PR body, or null when the body says nothing of its own.
+    summary: Option<String>,
     #[serde(flatten)]
     facts: describe::Description,
 }
@@ -517,6 +531,42 @@ fn noted(
         }
     }
     pr
+}
+
+/// The named GitHub PRs that `have` does not hold, as owner, repo and number, in a fixed order.
+/// A Bitbucket reference has a `:` in its owner and is left for the Bitbucket scan.
+fn missing_named(named: &HashSet<String>, have: &[Pr]) -> Vec<(String, String, u64)> {
+    let held: HashSet<String> = have
+        .iter()
+        .filter(|p| p.forge == Forge::Github)
+        .filter_map(|p| facts::key(&p.url))
+        .map(|k| k.to_lowercase())
+        .collect();
+    let mut missing: Vec<_> = named
+        .iter()
+        .filter(|k| !held.contains(&k.to_lowercase()))
+        .filter_map(|k| parse_ref(k, "").ok())
+        .filter(|(owner, _, _)| !owner.contains(':'))
+        .collect();
+    missing.sort();
+    missing
+}
+
+/// Adds the PRs fetched by name to `prs`. One that cannot be listed, because it is closed,
+/// merged or missing, becomes a warning instead of an error, and a repeat is added once.
+fn add_named(
+    prs: &mut Vec<Pr>,
+    asked: &[(String, String, u64)],
+    fetched: Vec<Result<Result<Pr, String>, String>>,
+    warnings: &mut Vec<String>,
+) {
+    for ((owner, repo, number), got) in asked.iter().zip(fetched) {
+        match got.and_then(|r| r) {
+            Ok(pr) if prs.iter().any(|p| p.url == pr.url) => {}
+            Ok(pr) => prs.push(pr),
+            Err(e) => warnings.push(format!("named PR {owner}/{repo}#{number} skipped: {e}")),
+        }
+    }
 }
 
 /// Adds the facts that need the clock and the settings to a freshly classified item.
@@ -730,18 +780,28 @@ fn run() -> Result<(), String> {
     if cmd == "describe" {
         let r = pr_ref.ok_or("this command needs a PR reference")?;
         let rules = load_rules(watch_file)?;
-        let (pr, diff) = if bitbucket::is_ref(&r) {
+        let (pr, diff, body) = if bitbucket::is_ref(&r) {
             let target = bitbucket::parse_ref(&r)?;
             (
                 bitbucket::fetch_light(&target)?,
                 bitbucket::fetch_diff(&target),
+                bitbucket::fetch_description(&target),
             )
         } else {
             let (owner, repo, number) = parse_ref(&r, &org)?;
             (
                 fetch_one(&owner, &repo, number)?,
                 fetch_diff(&owner, &repo, number),
+                fetch_body(&owner, &repo, number),
             )
+        };
+        // The diff facts are the point of describe, so a body that cannot be read only blanks the summary.
+        let summary = match body {
+            Ok(text) => summary::summarize(&text, &rules.template_prompts),
+            Err(e) => {
+                print_warnings(&[format!("the PR body was not read: {e}")]);
+                None
+            }
         };
         let facts = describe::describe(&pr.title, &diff.files()?, &rules);
         println!(
@@ -754,6 +814,7 @@ fn run() -> Result<(), String> {
                 author: &pr.author,
                 url: &pr.url,
                 head: &pr.head,
+                summary,
                 facts,
             })?
         );
@@ -882,6 +943,12 @@ fn run() -> Result<(), String> {
                 Err(e) if github_on => warnings.push(format!("Bitbucket was not read: {e}")),
                 Err(e) => return Err(e),
             }
+        }
+        if github_on {
+            // A named PR is judged whoever wrote it, so a review asked for by name has a verdict.
+            let missing = missing_named(&settings.named, &prs);
+            let fetched = parallel::parallel_map(&missing, 4, |(o, r, n)| fetch_named(o, r, *n));
+            add_named(&mut prs, &missing, fetched, &mut warnings);
         }
         prs.retain(|p| classify::ci_finished(&p.ci));
         print_warnings(&warnings);
@@ -1020,7 +1087,12 @@ fn run() -> Result<(), String> {
         searches.push(("@me", open.to_string()));
         let (ids, found) = search_authors(&org, &repos, &searches, ID_FIELDS, usize::MAX)?;
         let mut found = found;
-        let mut prs: Vec<Pr> = fetch_prs(&ids)?
+        let mut prs = fetch_prs(&ids)?;
+        // A named PR is asked for whoever wrote it, so the team search may not have found it.
+        let missing = missing_named(&settings.named, &prs);
+        let fetched = parallel::parallel_map(&missing, 4, |(o, r, n)| fetch_named(o, r, *n));
+        add_named(&mut prs, &missing, fetched, &mut found);
+        let mut prs: Vec<Pr> = prs
             .into_iter()
             .map(|p| noted(p, &dirs, &settings, &mut found))
             .collect();
@@ -1121,7 +1193,88 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::approve_refusal;
+    use super::{add_named, approve_refusal, missing_named};
+    use crate::classify::{Forge, Pr};
+    use std::collections::HashSet;
+
+    fn pr(url: &str, forge: Forge) -> Pr {
+        Pr {
+            url: url.into(),
+            forge,
+            ..Pr::default()
+        }
+    }
+
+    fn named(refs: &[&str]) -> HashSet<String> {
+        refs.iter().map(|r| r.to_string()).collect()
+    }
+
+    #[test]
+    fn a_named_pr_the_search_already_holds_is_not_fetched_again() {
+        let have = [pr("https://github.com/Acme/App/pull/7", Forge::Github)];
+        assert_eq!(
+            missing_named(&named(&["acme/app#7", "acme/app#9", "acme/api#1"]), &have),
+            vec![
+                ("acme".into(), "api".into(), 1),
+                ("acme".into(), "app".into(), 9)
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_named_means_nothing_to_fetch() {
+        let have = [pr("https://github.com/acme/app/pull/7", Forge::Github)];
+        assert!(missing_named(&named(&[]), &have).is_empty());
+    }
+
+    #[test]
+    fn a_bitbucket_reference_is_not_fetched_from_github() {
+        assert!(missing_named(&named(&["bb:ws/repo#7"]), &[]).is_empty());
+    }
+
+    #[test]
+    fn a_fetched_named_pr_joins_the_set_and_a_failed_one_is_a_warning() {
+        let mut prs = vec![pr("https://github.com/acme/app/pull/1", Forge::Github)];
+        let asked = vec![
+            ("acme".to_string(), "app".to_string(), 2),
+            ("acme".to_string(), "app".to_string(), 3),
+            ("acme".to_string(), "app".to_string(), 4),
+        ];
+        let fetched = vec![
+            Ok(Ok(pr("https://github.com/acme/app/pull/2", Forge::Github))),
+            Ok(Err("acme/app#3 is merged, not open".to_string())),
+            Err("the fetch panicked".to_string()),
+        ];
+        let mut warnings = Vec::new();
+        add_named(&mut prs, &asked, fetched, &mut warnings);
+        let urls: Vec<&str> = prs.iter().map(|p| p.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://github.com/acme/app/pull/1",
+                "https://github.com/acme/app/pull/2"
+            ]
+        );
+        assert_eq!(
+            warnings,
+            [
+                "named PR acme/app#3 skipped: acme/app#3 is merged, not open",
+                "named PR acme/app#4 skipped: the fetch panicked"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_named_pr_found_twice_is_listed_once() {
+        let mut prs = vec![pr("https://github.com/acme/app/pull/1", Forge::Github)];
+        let asked = vec![("acme".to_string(), "app".to_string(), 1)];
+        let fetched = vec![Ok(Ok(pr(
+            "https://github.com/acme/app/pull/1",
+            Forge::Github,
+        )))];
+        add_named(&mut prs, &asked, fetched, &mut Vec::new());
+        assert_eq!(prs.len(), 1);
+    }
 
     #[test]
     fn approve_refuses_a_bitbucket_reference_without_calling_anything() {

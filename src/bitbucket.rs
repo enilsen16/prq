@@ -673,6 +673,17 @@ pub fn fetch_light(r: &BbRef) -> Result<Pr, String> {
     Ok(light(&r.workspace, &r.repo, fetch_summary(r)?))
 }
 
+/// The description the author wrote, as markdown. Empty when there is none.
+pub fn fetch_description(r: &BbRef) -> Result<String, String> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Described {
+        #[serde(deserialize_with = "null_as_default")]
+        description: String,
+    }
+    get::<Described>(&format!("{}?fields=description", r.base())).map(|d| d.description)
+}
+
 pub fn fetch_diff(r: &BbRef) -> DiffFetch {
     diff_fetch(api(&format!("{}/diff", r.base())))
 }

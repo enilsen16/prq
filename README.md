@@ -7,7 +7,7 @@ It is made for tools, not for people. Each command answers one question, prints 
 ## What it does
 
 - **Whose turn:** `prq list` and `prq next` read the open pull requests by you and your team and say who must act on each one: you, a reviewer, or the author.
-- **What a change does:** `prq describe` reads a diff and reports the areas, symbols and tests it touches.
+- **What a change does:** `prq describe` reads a diff and reports the areas, symbols and tests it touches, with a `summary` taken from the first real paragraph of the PR body.
 - **What to look at:** `prq watch` returns only the pull requests that hit a topic you care about, such as schema changes or CI files.
 - **How review is going:** `prq stats` reports hours to first review and to approval, review traffic per pull request, and open pull requests behind a change request.
 - **What could be approved:** `prq run --once` records a verdict for each open team pull request in a log. It approves nothing.
@@ -57,6 +57,8 @@ prq describe owner/repo#123       # what it changes
 prq watch                         # open pull requests that hit a watch topic
 prq stats --since 2026-01-01      # review numbers for merged pull requests
 ```
+
+`--named a,b` lists the pull requests you name whoever wrote them, next to your team's, so a review you were asked for outside `PRQ_TEAM` shows up with `requested: true`. A named pull request that is closed, merged or missing is a warning, not an error. Bitbucket references are not fetched this way.
 
 A pull request reference is a URL, `owner/repo#123`, or `repo#123` with `--org`. A Bitbucket reference is a URL or `bb:workspace/repo#123`.
 

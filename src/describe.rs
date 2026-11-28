@@ -9,8 +9,13 @@ use std::sync::OnceLock;
 
 /// Each symbol list stops here, so one huge change cannot flood the output.
 const MAX_SYMBOLS: usize = 20;
+/// Only the first changed symbols carry their old and new line, so a large change stays small.
+const MAX_WITH_LINES: usize = 6;
 const MAX_TESTS: usize = 30;
-const MAX_LINE: usize = 160;
+const MAX_LINE: usize = 120;
+/// A test title longer than this is cut, so a long list of tests stays readable.
+const MAX_TITLE: usize = 90;
+const MAX_TESTS_EDITED: usize = 15;
 
 #[derive(Debug, Default, Serialize, PartialEq)]
 pub struct Split {
@@ -121,7 +126,7 @@ fn name_on(line: &str) -> Option<String> {
 fn title_on(line: &str) -> Option<String> {
     let c = test_title().captures(line)?;
     let m = c.get(1).or(c.get(2)).or(c.get(3))?;
-    Some(m.as_str().to_string())
+    Some(m.as_str().chars().take(MAX_TITLE).collect())
 }
 
 /// The tests a test file's lines declare. Helpers are left out where the language
@@ -272,15 +277,31 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
 
     let mut areas: Vec<Area> = areas.into_values().collect();
     areas.sort_by(|a, b| b.lines.cmp(&a.lines).then(a.path.cmp(&b.path)));
+    // A change that fills every list gets shorter lists, so its output stays small.
+    let total: usize = [&added, &removed, &changed, &edited]
+        .iter()
+        .map(|l| l.len())
+        .sum();
+    let cap = if total > 2 * MAX_SYMBOLS {
+        MAX_SYMBOLS / 2
+    } else {
+        MAX_SYMBOLS
+    };
     let more = [&added, &removed, &changed, &edited]
         .iter()
-        .map(|l| l.len().saturating_sub(MAX_SYMBOLS))
+        .map(|l| l.len().saturating_sub(cap))
         .sum();
     for list in [&mut added, &mut removed, &mut changed, &mut edited] {
-        list.truncate(MAX_SYMBOLS);
+        list.truncate(cap);
+    }
+    if total > 2 * MAX_SYMBOLS {
+        tests_added.truncate(MAX_TESTS / 2);
+    }
+    for c in changed.iter_mut().skip(MAX_WITH_LINES) {
+        (c.before, c.after) = (None, None);
     }
     tests_added.truncate(MAX_TESTS);
-    tests_edited.truncate(MAX_TESTS);
+    tests_edited.truncate(MAX_TESTS_EDITED);
     let topics = rules.hits(files);
 
     Description {

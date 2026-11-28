@@ -149,6 +149,37 @@ pub fn already_judged(seen: &HashSet<String>, pr: &Pr, not_ready: &[&str]) -> bo
 }
 
 /// owner/name, read from the URL because search results carry only the name.
+/// Why `run` should hold its verdict for now. Most changes after a first green
+/// head answer a teammate's review, so a verdict waits for one and for the pull
+/// request to go quiet after it.
+pub fn waiting(pr: &Pr, hours: f64, now: i64) -> Option<&'static str> {
+    if hours <= 0.0 {
+        return None;
+    }
+    let by_author = |r: &&crate::classify::Review| {
+        if r.author_id.is_empty() {
+            r.author == pr.author
+        } else {
+            r.author_id == pr.author_id
+        }
+    };
+    let peers: Vec<_> = pr
+        .reviews
+        .iter()
+        .filter(|r| !r.bot && !by_author(r))
+        .collect();
+    if peers.is_empty() {
+        return Some("no-review");
+    }
+    let last = peers
+        .iter()
+        .map(|r| r.submitted_at.as_str())
+        .chain([pr.head_committed_at.as_str()])
+        .filter_map(crate::time::epoch)
+        .max()?;
+    ((now - last) as f64 <= hours * 3600.0).then_some("not-quiet")
+}
+
 fn full_repo(pr: &Pr) -> String {
     match parse_ref(&pr.url, "") {
         Ok((owner, name, _)) => format!("{owner}/{name}"),
@@ -381,7 +412,9 @@ pub fn batch(
     let mut todo = Vec::new();
     for pr in prs {
         let not_ready = if check_ready {
-            classify::not_ready(&pr)
+            let mut codes = classify::not_ready(&pr);
+            codes.extend(waiting(&pr, rules.wait_hours, crate::time::now_secs()));
+            codes
         } else {
             Vec::new()
         };
@@ -810,5 +843,42 @@ new file mode 100644
         );
         assert_eq!(v["verdicts"]["needs-human"], 1);
         assert_eq!(v["reasons"]["judge:pricing"], 1);
+    }
+
+    fn reviewed(by: &str, at: &str, bot: bool) -> crate::classify::Review {
+        crate::classify::Review {
+            author: by.to_string(),
+            author_id: String::new(),
+            state: "COMMENTED".to_string(),
+            commit: "abc".to_string(),
+            submitted_at: at.to_string(),
+            bot,
+        }
+    }
+
+    #[test]
+    fn a_verdict_waits_for_a_review_and_then_for_quiet() {
+        let now = crate::time::epoch("2026-01-02T12:00:00Z").unwrap();
+        let mut p = pr();
+        p.head_committed_at = "2026-01-02T06:00:00Z".to_string();
+        assert_eq!(waiting(&p, 0.0, now), None);
+        assert_eq!(waiting(&p, 2.0, now), Some("no-review"));
+
+        // A bot and the author do not count as a teammate's review.
+        let author = p.author.clone();
+        p.reviews = vec![
+            reviewed("helper", "2026-01-02T07:00:00Z", true),
+            reviewed(&author, "2026-01-02T07:00:00Z", false),
+        ];
+        assert_eq!(waiting(&p, 2.0, now), Some("no-review"));
+
+        p.reviews
+            .push(reviewed("peer", "2026-01-02T11:00:00Z", false));
+        assert_eq!(waiting(&p, 2.0, now), Some("not-quiet"));
+        assert_eq!(waiting(&p, 2.0, now + 3601), None);
+
+        // A commit after the review starts the wait again.
+        p.head_committed_at = "2026-01-02T12:30:00Z".to_string();
+        assert_eq!(waiting(&p, 2.0, now + 3601), Some("not-quiet"));
     }
 }

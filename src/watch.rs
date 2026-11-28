@@ -15,9 +15,11 @@ const MAX_EVIDENCE: usize = 5;
 #[serde(default, deny_unknown_fields)]
 struct Config {
     area_depth: usize,
+    wait_hours: f64,
     test_paths: Vec<String>,
     generated_paths: Vec<String>,
     doc_paths: Vec<String>,
+    template_prompts: Vec<String>,
     topic: Vec<TopicConfig>,
     judge: Option<JudgeConfig>,
     question: Vec<Question>,
@@ -28,6 +30,7 @@ impl Default for Config {
         let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
         Config {
             area_depth: 2,
+            wait_hours: 0.0,
             test_paths: list(&[
                 r"(^|/)tests?/",
                 r"(^|/)testing/",
@@ -45,6 +48,7 @@ impl Default for Config {
                 r"(^|/)(go\.sum|package-lock\.json|pnpm-lock\.yaml)$",
             ]),
             doc_paths: list(&[r"\.(mdx?|rst|adoc)$", r"(^|/)docs?/"]),
+            template_prompts: list(&["describe your changes"]),
             topic: Vec::new(),
             judge: None,
             question: Vec::new(),
@@ -76,6 +80,11 @@ struct Topic {
 
 pub struct Rules {
     pub area_depth: usize,
+    /// How long a reviewed pull request must go without a commit or a review
+    /// before `run` gives it a final verdict. Zero turns the wait off.
+    pub wait_hours: f64,
+    /// Lines of a pull request template that a summary skips, in lower case.
+    pub template_prompts: Vec<String>,
     tests: Vec<Regex>,
     generated: Vec<Regex>,
     docs: Vec<Regex>,
@@ -155,6 +164,15 @@ impl Rules {
             judge,
             hash: fnv1a(text),
             area_depth: config.area_depth.max(1),
+            wait_hours: config.wait_hours.max(0.0),
+            template_prompts: config
+                .template_prompts
+                .iter()
+                .map(|p| {
+                    p.trim_matches(|c: char| c.is_whitespace() || "#*_:?.".contains(c))
+                        .to_lowercase()
+                })
+                .collect(),
             tests: compile(&config.test_paths, "test_paths")?,
             generated: compile(&config.generated_paths, "generated_paths")?,
             docs: compile(&config.doc_paths, "doc_paths")?,

@@ -167,7 +167,7 @@ fn claimed(pr: &Pr, now: i64, hours: i64) -> bool {
 }
 
 /// `owner/repo#number`, the form `Settings::named` holds.
-fn key(url: &str) -> Option<String> {
+pub fn key(url: &str) -> Option<String> {
     parse_ref(url, "")
         .ok()
         .map(|(o, r, n)| format!("{o}/{r}#{n}"))
