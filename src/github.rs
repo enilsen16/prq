@@ -566,6 +566,17 @@ pub fn fetch_diff(owner: &str, repo: &str, number: u64) -> DiffFetch {
     DiffFetch::from_gh(gh(&["pr", "diff", &number.to_string(), "--repo", &slug]))
 }
 
+/// The change a commit made against its base branch, for a head a pull request has left.
+pub fn fetch_diff_at(owner: &str, repo: &str, base: &str, sha: &str) -> DiffFetch {
+    let path = format!("repos/{owner}/{repo}/compare/{base}...{sha}");
+    DiffFetch::from_gh(gh(&[
+        "api",
+        &path,
+        "-H",
+        "Accept: application/vnd.github.diff",
+    ]))
+}
+
 /// The HTTP status `gh` names in an error, such as 422 in "Validation Failed (HTTP 422)".
 fn http_status(err: &str) -> Option<u16> {
     let (_, rest) = err.split_once("HTTP ")?;
@@ -831,7 +842,7 @@ fn plain_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
-const OUTCOME_FIELDS: &str = "number title url createdAt mergedAt author{login} \
+const OUTCOME_FIELDS: &str = "number title url createdAt mergedAt baseRefName author{login} \
 commits(last:100){nodes{commit{oid}}} \
 reviews(first:100,states:[APPROVED]){nodes{submittedAt author{login __typename}}} \
 timelineItems(itemTypes:[READY_FOR_REVIEW_EVENT],last:1){nodes{... on ReadyForReviewEvent{createdAt}}} \

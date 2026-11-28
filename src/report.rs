@@ -22,7 +22,30 @@ pub struct Outcome {
     pub hours_to_approval: Option<f64>,
     /// None when the judged head is not among the last commits GitHub returns.
     pub commits_after_head: Option<usize>,
+    /// The branch the pull request targets, for reading the change at an older head.
+    pub base: String,
+    /// Set when the judged head was read again: true when it held the same changed lines.
+    pub same_change: Option<bool>,
     pub files: Vec<String>,
+}
+
+impl Outcome {
+    /// True when the code is known to be what was judged. A rebase or a merge of
+    /// the base branch moves the head and changes no line of the pull request.
+    pub fn unchanged(&self) -> bool {
+        self.commits_after_head == Some(0) || self.same_change == Some(true)
+    }
+}
+
+/// True when two diffs change the same lines in the same files.
+pub fn same_change(a: &[FileDiff], b: &[FileDiff]) -> bool {
+    let lines = |d: &[FileDiff]| -> BTreeMap<String, (Vec<String>, Vec<String>)> {
+        d.iter()
+            .filter(|f| !f.added.is_empty() || !f.removed.is_empty())
+            .map(|f| (f.path.clone(), (f.added.clone(), f.removed.clone())))
+            .collect()
+    };
+    lines(a) == lines(b)
 }
 
 /// A merged pull request that might fix or revert an earlier one.
@@ -104,6 +127,8 @@ pub fn outcome(repo: &str, node: &Value, judged_head: &str) -> Outcome {
             .iter()
             .position(|c| *c == judged_head)
             .map(|i| commits.len() - 1 - i),
+        base: node["baseRefName"].as_str().unwrap_or_default().to_string(),
+        same_change: None,
         files: paths(node),
     }
 }
@@ -233,9 +258,11 @@ pub struct VerdictStats {
     pub merged: usize,
     pub human_approved: usize,
     pub approved_no_further_commits: usize,
-    /// Share of the merged ones a person approved with no commit after the judged head.
+    /// Share of the merged ones a person approved with the code as it was judged.
     pub approved_no_further_commits_share: Option<f64>,
     pub with_follow_up: usize,
+    /// Checked ones, merged or open, whose changed lines are not the judged ones any more.
+    pub changed_after: usize,
     pub median_hours_to_approval: Option<f64>,
 }
 
@@ -278,6 +305,23 @@ pub fn latest(log: &[Logged]) -> Vec<Logged> {
         .collect()
 }
 
+/// The line each pull request is scored on: its first would-approve line, since
+/// that is the head an approval would have gone to, and otherwise its last line.
+pub fn scored(log: &[Logged]) -> Vec<Logged> {
+    let mut first: HashMap<&str, &Logged> = HashMap::new();
+    for l in log.iter().filter(|l| l.verdict == "would-approve") {
+        first.entry(l.url.as_str()).or_insert(l);
+    }
+    latest(log)
+        .into_iter()
+        .map(|l| {
+            first
+                .get(l.url.as_str())
+                .map_or(l.clone(), |f| (*f).clone())
+        })
+        .collect()
+}
+
 pub fn median(mut v: Vec<f64>) -> Option<f64> {
     if v.is_empty() {
         return None;
@@ -311,6 +355,13 @@ pub fn summarize(
             continue;
         };
         report.checked += 1;
+        if !o.unchanged() {
+            report
+                .verdicts
+                .entry(e.verdict.clone())
+                .or_default()
+                .changed_after += 1;
+        }
         if o.merged_at.is_none() {
             continue;
         }
@@ -318,7 +369,7 @@ pub fn summarize(
         let stats = report.verdicts.entry(e.verdict.clone()).or_default();
         if o.human_approved {
             stats.human_approved += 1;
-            if o.commits_after_head == Some(0) {
+            if o.unchanged() {
                 stats.approved_no_further_commits += 1;
             }
         }
@@ -373,8 +424,27 @@ pub fn summarize(
 /// Reads a shadow log and checks its latest lines against GitHub.
 pub fn build(log: &str, rules: &Rules, limit: usize) -> Result<Report, String> {
     let text = std::fs::read_to_string(log).map_err(|e| format!("cannot read {log}: {e}"))?;
-    let entries = latest(&read_log(&text));
-    let outcomes = fetch_outcomes(&entries[..entries.len().min(limit)]);
+    let entries = scored(&read_log(&text));
+    let mut outcomes = fetch_outcomes(&entries[..entries.len().min(limit)]);
+    // A moved head is read again, so a rebase is not taken for a code change.
+    let moved: Vec<&Logged> = entries
+        .iter()
+        .filter(|e| outcomes.get(&e.url).is_some_and(|o| !o.unchanged()))
+        .collect();
+    let same = crate::parallel::parallel_map(&moved, 8, |e| {
+        let (owner, name, number) = parse_ref(&e.url, "").ok()?;
+        let base = &outcomes.get(&e.url)?.base;
+        let then = crate::github::fetch_diff_at(&owner, &name, base, &e.head)
+            .files()
+            .ok()?;
+        let now = fetch_diff(&owner, &name, number).files().ok()?;
+        Some((e.url.clone(), same_change(&then, &now)))
+    });
+    for (url, same) in same.into_iter().flatten().flatten() {
+        if let Some(o) = outcomes.get_mut(&url) {
+            o.same_change = Some(same);
+        }
+    }
     let (laters, capped) = fetch_laters(&outcomes)?;
     let urls = diffs_needed(&outcomes, &laters, rules);
     let diffs: Diffs = crate::parallel::parallel_map(&urls, 8, |url| {
@@ -722,5 +792,47 @@ mod tests {
         assert_eq!(median(vec![]), None);
         assert_eq!(median(vec![3.0, 1.0, 2.0]), Some(2.0));
         assert_eq!(median(vec![4.0, 1.0, 2.0, 3.0]), Some(2.5));
+    }
+
+    #[test]
+    fn a_pull_request_is_scored_on_its_first_would_approve_head() {
+        let log = vec![
+            logged("u/1", "a", "not-ready"),
+            logged("u/1", "b", "would-approve"),
+            logged("u/1", "c", "needs-human"),
+            logged("u/2", "d", "needs-human"),
+            logged("u/2", "e", "not-ready"),
+        ];
+        let heads: Vec<(String, String)> = scored(&log)
+            .into_iter()
+            .map(|l| (l.head, l.verdict))
+            .collect();
+        assert_eq!(
+            heads,
+            vec![
+                ("b".to_string(), "would-approve".to_string()),
+                ("e".to_string(), "not-ready".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rebase_is_the_same_change_and_a_new_line_is_not() {
+        let then = vec![file("a.go", &["x := 1"], &["x := 0"])];
+        let rebased = vec![
+            file("a.go", &["x := 1"], &["x := 0"]),
+            file("b.go", &[], &[]),
+        ];
+        let edited = vec![file("a.go", &["x := 2"], &["x := 0"])];
+        assert!(same_change(&then, &rebased));
+        assert!(!same_change(&then, &edited));
+    }
+
+    #[test]
+    fn a_moved_head_with_the_same_change_counts_as_unchanged() {
+        let mut o = outcome("acme/shop", &node(), "gone");
+        assert!(!o.unchanged());
+        o.same_change = Some(true);
+        assert!(o.unchanged());
     }
 }

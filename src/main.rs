@@ -52,7 +52,7 @@ shadow approver (GitHub only, records what it would approve, never writes to Git
                        the same over merged team PRs, newest first. Readiness is not
                        checked, only the change. Default log ~/.local/state/prq/replay.jsonl
   shadow report        compare a log's verdicts with what people did: approvals, hours
-                       to approval, commits after the judged head, reverts and fixes.
+                       to approval, code changes after the judged head, reverts and fixes.
                        A later fix PR counts as a follow-up only when it removes or
                        rewrites a code line the judged PR added (tests, docs, comments
                        lines under 20 characters and lines the judged PR added twice do
@@ -149,7 +149,10 @@ output
             {log, entries, checked, unchecked, followUpScanCapped,
              followUpsUnread (fixes counted because a diff could not be read),
              verdicts: {verdict: {count, merged, humanApproved, approvedNoFurtherCommits,
-                        approvedNoFurtherCommitsShare, withFollowUp, medianHoursToApproval}},
+                        approvedNoFurtherCommitsShare, withFollowUp, changedAfter,
+                        medianHoursToApproval}},
+            A pull request is scored on its first would-approve head, or its last line when
+            it has none. A moved head is read again, so a rebase is not a code change.
              wouldApproveFollowUps: [{url, by: [url], lines: [\"path: reworked line\"]}]}
   judge     {model, judge: {answers, evidence, summary} | null, error, inputTokens,
              outputTokens}
