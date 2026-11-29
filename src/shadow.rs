@@ -33,6 +33,8 @@ pub struct LogLine {
     pub model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub judge_retries: u64,
+    pub judge_seconds: f64,
     pub rules: String,
 }
 
@@ -234,6 +236,9 @@ pub fn evaluate(
     let (input_tokens, output_tokens) = asked
         .as_ref()
         .map_or((0, 0), |a| (a.input_tokens, a.output_tokens));
+    let (judge_retries, judge_seconds) = asked
+        .as_ref()
+        .map_or((0, 0.0), |a| (a.retries, (a.seconds * 10.0).round() / 10.0));
     let model = rules
         .judge
         .as_ref()
@@ -281,6 +286,8 @@ pub fn evaluate(
         model,
         input_tokens,
         output_tokens,
+        judge_retries,
+        judge_seconds,
         rules: rules.hash.clone(),
     })
 }
@@ -311,6 +318,8 @@ fn carried(
         model: None,
         input_tokens: 0,
         output_tokens: 0,
+        judge_retries: 0,
+        judge_seconds: 0.0,
         rules: rules.hash.clone(),
     }
 }
@@ -544,6 +553,8 @@ new file mode 100644
                     evidence: vec![],
                     summary: "Adds shipping to the total.".into(),
                 }),
+                retries: 0,
+                seconds: 0.0,
                 input_tokens: 100,
                 output_tokens: 20,
             })
@@ -708,6 +719,8 @@ new file mode 100644
                 "inputTokens",
                 "judge",
                 "judgeError",
+                "judgeRetries",
+                "judgeSeconds",
                 "model",
                 "number",
                 "outputTokens",

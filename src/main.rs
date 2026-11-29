@@ -156,7 +156,8 @@ output
              judgeFailures, inputTokens, outputTokens, log}
   log line  {time, source (run|replay), repo, number, url, title, author, head, verdict,
              reasons, risk: [code] | null, topics, judge: {answers: {key: bool}, evidence, summary} | null,
-             judgeError, model, inputTokens, outputTokens, rules (hash of the rule file)}
+             judgeError, model, inputTokens, outputTokens, judgeRetries (calls sent again after
+             a throttle or network error), judgeSeconds, rules (hash of the rule file)}
   shadow report
             {log, entries, checked, unchecked, followUpScanCapped,
              followUpsUnread (fixes counted because a diff could not be read),
@@ -167,7 +168,7 @@ output
             it has none. A moved head is read again, so a rebase is not a code change.
              wouldApproveFollowUps: [{url, by: [url], lines: [\"path: reworked line\"]}]}
   judge     {model, judge: {answers, evidence, summary} | null, error, inputTokens,
-             outputTokens}
+             outputTokens, retries, seconds}
   item.turn        approve | re-review | review | fix | merge   (viewer acts)
                    wait-approval | wait-review                  (a reviewer acts)
                    wait-author | draft                          (the author acts)
@@ -235,10 +236,17 @@ struct UnitListing<'a> {
 
 /// Reads the members of each gated team. A team that cannot be read stops the run: without it a gated PR would look free.
 fn load_gated(org: &str, slugs: &str, settings: &mut facts::Settings) -> Result<(), String> {
-    for slug in slugs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    let slugs: Vec<&str> = slugs
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let members =
+        parallel::parallel_map(&slugs, slugs.len().max(1), |slug| team_members(org, slug));
+    for (slug, members) in slugs.iter().zip(members) {
         settings.gated.push(facts::GatedTeam {
             slug: slug.to_string(),
-            members: team_members(org, slug)?,
+            members: members??,
         });
     }
     Ok(())
@@ -466,6 +474,8 @@ struct JudgeOut {
     error: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
+    retries: u64,
+    seconds: f64,
 }
 
 fn judge_file(rules: &watch::Rules, path: &str) -> Result<JudgeOut, String> {
@@ -480,6 +490,8 @@ fn judge_file(rules: &watch::Rules, path: &str) -> Result<JudgeOut, String> {
         error: None,
         input_tokens: 0,
         output_tokens: 0,
+        retries: 0,
+        seconds: 0.0,
     };
     let text = rules.judge_input(&text, &diff::parse(&text));
     if !j.fits(&text) {
@@ -489,6 +501,8 @@ fn judge_file(rules: &watch::Rules, path: &str) -> Result<JudgeOut, String> {
     let asked = j.ask(&text, &shadow::bedrock_token(rules)?)?;
     out.input_tokens = asked.input_tokens;
     out.output_tokens = asked.output_tokens;
+    out.retries = asked.retries;
+    out.seconds = (asked.seconds * 10.0).round() / 10.0;
     match asked.result {
         Ok(a) => out.judge = Some(a),
         Err(e) => out.error = Some(e),
@@ -830,15 +844,18 @@ fn run() -> Result<(), String> {
             let item = classify(bitbucket::fetch_one(&target)?, &me);
             return show(&finish(item, &settings, &me, &verdicts), table);
         }
-        let me = github_viewer()?;
         let (owner, repo, number) = parse_ref(&r, &org)?;
-        load_gated(&owner, &gated, &mut settings)?;
-        let mut pr = [noted(
-            fetch_one(&owner, &repo, number)?,
-            &dirs,
-            &settings,
-            &mut Vec::new(),
-        )];
+        // The three lookups do not depend on each other, so they run together.
+        let (me, teams, fetched) = std::thread::scope(|s| {
+            let me = s.spawn(github_viewer);
+            let fetched = s.spawn(|| fetch_one(&owner, &repo, number));
+            let teams = load_gated(&owner, &gated, &mut settings);
+            (me.join(), teams, fetched.join())
+        });
+        let me = me.map_err(|_| "the viewer lookup stopped")??;
+        teams?;
+        let fetched = fetched.map_err(|_| "the pull request lookup stopped")??;
+        let mut pr = [noted(fetched, &dirs, &settings, &mut Vec::new())];
         fetch_extras(&mut pr, &me)?;
         let [pr] = pr;
         let item = finish(classify(pr, &me), &settings, &me, &verdicts);

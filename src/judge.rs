@@ -91,6 +91,9 @@ pub struct Asked {
     pub result: Result<Answers, String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Calls sent again after a throttle or a network error.
+    pub retries: u64,
+    pub seconds: f64,
 }
 
 impl Judge {
@@ -197,13 +200,18 @@ impl Judge {
             result: Err(String::new()),
             input_tokens: 0,
             output_tokens: 0,
+            retries: 0,
+            seconds: 0.0,
         };
         let mut runs = Vec::new();
-        let deadline = Instant::now() + BUDGET;
+        let start = Instant::now();
+        let deadline = start + BUDGET;
         for _ in 0..self.config.asks {
             let one = self.ask_run(diff, token, deadline)?;
             total.input_tokens += one.input_tokens;
             total.output_tokens += one.output_tokens;
+            total.retries += one.retries;
+            total.seconds = start.elapsed().as_secs_f64();
             match one.result {
                 Ok(a) => runs.push(a),
                 Err(e) => {
@@ -224,9 +232,11 @@ impl Judge {
             result: Err(String::new()),
             input_tokens: 0,
             output_tokens: 0,
+            retries: 0,
+            seconds: 0.0,
         };
         for _ in 0..2 {
-            asked.result = match self.ask_once(diff, token, deadline)? {
+            asked.result = match self.ask_once(diff, token, deadline, &mut asked.retries)? {
                 Ok(reply) => {
                     asked.input_tokens += reply.input_tokens;
                     asked.output_tokens += reply.output_tokens;
@@ -249,12 +259,14 @@ impl Judge {
         diff: &str,
         token: &str,
         deadline: Instant,
+        retries: &mut u64,
     ) -> Result<Result<Reply, String>, String> {
         let body = self.request_body(diff).to_string();
         let url = self.url();
         let mut last = String::new();
         for attempt in 0..5u64 {
             if attempt > 0 {
+                *retries += 1;
                 std::thread::sleep(Duration::from_secs(3 * attempt));
             }
             let left = deadline.saturating_duration_since(Instant::now());
