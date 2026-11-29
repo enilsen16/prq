@@ -387,6 +387,16 @@ pub fn apply(items: &mut [Item], settings: &Settings, me: &str, now: i64) {
             now,
             settings.settle_minutes,
         );
+        if item.pr.forge == Forge::Github && !item.pr.authored_by(me) {
+            let replies = &item.pr.thread_replies;
+            item.threads_waiting_on_author = Some(threads_waiting(replies, &item.pr.author));
+            item.threads_answered_by_author = Some(
+                replies
+                    .iter()
+                    .filter(|r| r.author.eq_ignore_ascii_case(&item.pr.author))
+                    .count(),
+            );
+        }
         if item.pr.forge == Forge::Github && item.pr.authored_by(me) {
             own_facts(item, settings, me);
             if !item.pr.draft {
@@ -1106,7 +1116,22 @@ mod tests {
             gated: vec![team("core", &[])],
             ..Settings::default()
         };
-        let mut items: Vec<Item> = vec![p, d]
+        let mut theirs = peer(3, &ago(600), 10);
+        theirs.thread_replies = vec![
+            Reply {
+                author: "ana".into(),
+                bot: false,
+            },
+            Reply {
+                author: "ben".into(),
+                bot: false,
+            },
+            Reply {
+                author: "lint".into(),
+                bot: true,
+            },
+        ];
+        let mut items: Vec<Item> = vec![p, d, theirs]
             .into_iter()
             .map(|p| crate::classify::classify(p, "me"))
             .collect();
@@ -1123,5 +1148,14 @@ mod tests {
             "a draft waits on nobody"
         );
         assert!(d.get("freshReviewers").is_none());
+        assert!(v.get("threadsWaitingOnAuthor").is_none());
+        let theirs = items.iter().find(|i| i.pr.number == 3).unwrap();
+        let t = serde_json::to_value(theirs).unwrap();
+        assert_eq!(
+            t["threadsWaitingOnAuthor"], 1,
+            "the author and a bot do not count"
+        );
+        assert_eq!(t["threadsAnsweredByAuthor"], 1);
+        assert!(t.get("threadsWaitingOnMe").is_none());
     }
 }

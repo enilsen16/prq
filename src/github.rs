@@ -701,8 +701,8 @@ pub fn needs_own_commits(pr: &Pr, me: &str) -> bool {
         || crate::classify::human_reviews(pr, me).any(|r| r.commit != pr.head)
 }
 
-/// Reads, for the viewer's own PRs, the fields that are too costly to ask for on every PR:
-/// the last commenter of each unresolved thread, and the PR's own commits where a reviewer
+/// Reads the fields that are too costly to ask for on every PR: the last commenter of each
+/// unresolved thread, and for the viewer's own PRs the PR's own commits where a reviewer
 /// is not at the head. Only the PRs that need them are asked, in one query each.
 pub fn fetch_extras(prs: &mut [Pr], me: &str) -> Result<(), String> {
     let own = |p: &Pr| p.forge == Forge::Github && p.authored_by(me) && !p.node_id.is_empty();
@@ -712,7 +712,11 @@ pub fn fetch_extras(prs: &mut [Pr], me: &str) -> Result<(), String> {
             .map(|p| p.node_id.clone())
             .collect()
     };
-    let with_threads = ids(&|p| p.open_threads > 0);
+    let with_threads: Vec<String> = prs
+        .iter()
+        .filter(|p| p.forge == Forge::Github && !p.node_id.is_empty() && p.open_threads > 0)
+        .map(|p| p.node_id.clone())
+        .collect();
     let with_commits = ids(&|p| !p.draft && needs_own_commits(p, me));
     let (threads, commits) = std::thread::scope(|scope| {
         let t = scope.spawn(|| fetch_values(&refs(&with_threads), THREAD_FIELDS));

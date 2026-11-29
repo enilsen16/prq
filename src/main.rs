@@ -195,6 +195,10 @@ output
                    none asks for changes, and GitHub has no approval yet
   item.threadsWaitingOnMe  on your own PRs: unresolved review threads whose last comment is by
                    a person other than you (a bot does not count). It does not change the turn
+  item.threadsWaitingOnAuthor  on other people's PRs: unresolved review threads whose last
+                   comment is by a person other than the author (a bot does not count)
+  item.threadsAnsweredByAuthor  on other people's PRs: unresolved review threads whose last
+                   comment is by the author, so a reviewer has the next move
   item.gatedTeams  the --gated-teams slugs that were asked for a review or have a reviewer
   item.queue       other people's open PRs: new | updated, or why it is skipped: wip | claimed |
                    seen | settling | capped. item.rank orders the new and updated ones,

@@ -96,7 +96,7 @@ pub struct Pr {
     /// GitHub's ID for the PR, used to read more fields for it. Not printed.
     #[serde(skip)]
     pub node_id: String,
-    /// The last comment of each unresolved thread. Read only for the viewer's own PRs with open threads.
+    /// The last comment of each unresolved thread. Read only for GitHub PRs with open threads.
     #[serde(skip)]
     pub thread_replies: Vec<Reply>,
     /// The last commits of the PR itself, oldest first. Read only when a reviewer's commit is not the head.
@@ -361,6 +361,14 @@ pub struct Item {
     /// Set on the viewer's own GitHub PRs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threads_waiting_on_me: Option<usize>,
+    /// Unresolved review threads whose last comment is by a person other than the author.
+    /// Set on other people's GitHub PRs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads_waiting_on_author: Option<usize>,
+    /// Unresolved review threads whose last comment is by the author, so a reviewer has the next move.
+    /// Set on other people's GitHub PRs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads_answered_by_author: Option<usize>,
     /// The gated teams that requested this review or have a member among the reviewers.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gated_teams: Vec<String>,
@@ -551,6 +559,8 @@ pub fn classify(pr: Pr, me: &str) -> Item {
         fresh_reviewers: Vec::new(),
         waits_on_approval: None,
         threads_waiting_on_me: None,
+        threads_waiting_on_author: None,
+        threads_answered_by_author: None,
         shadow: None,
         gated_teams: Vec::new(),
         queue: None,
