@@ -564,6 +564,28 @@ pub fn fetch_body(owner: &str, repo: &str, number: u64) -> Result<String, String
     ])
 }
 
+/// The newest pull request whose head is `branch`, whatever its state.
+pub fn pr_on_branch(owner: &str, repo: &str, branch: &str) -> Result<Option<u64>, String> {
+    let slug = format!("{owner}/{repo}");
+    let out = gh(&[
+        "pr",
+        "list",
+        "-R",
+        &slug,
+        "--head",
+        branch,
+        "--state",
+        "all",
+        "--limit",
+        "1",
+        "--json",
+        "number",
+        "-q",
+        ".[0].number",
+    ])?;
+    Ok(out.trim().parse().ok())
+}
+
 /// What fetching one pull request diff gave.
 pub enum DiffFetch {
     Text(String),

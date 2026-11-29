@@ -6,11 +6,13 @@ mod diff;
 mod facts;
 mod github;
 mod judge;
+mod literals;
 mod notes;
 mod parallel;
 mod report;
 mod searchable;
 mod shadow;
+mod stack;
 mod stats;
 mod summary;
 mod time;
@@ -138,17 +140,24 @@ output
   its commit is the head at that moment, read from the history.
   watch --since does not cover Bitbucket, whose listing has no merge date.
   run --once covers Bitbucket too. shadow replay and shadow report do not, for the same reason.
-  describe  {forge, repo, number, title, author, url, head, summary, files, additions, deletions,
-             split, areas, symbols, testsAdded, testsEdited, claim, topics, watch}
+  describe  {forge, repo, number, title, author, url, head, summary, stack, files, additions, deletions,
+             split, areas, symbols, testsAdded, testsEdited, literals, claim, topics, watch}
             summary: the first real paragraph of the PR body (the description on Bitbucket),
             one or two sentences of at most 300 characters, links cut to their text. Headings,
             template prompts, stack notes and checklists are skipped. null when the body has
             nothing else, or cannot be read (a warning goes to stderr).
+            stack: {position (such as 2/3), base (a base branch that is not a trunk), below
+            (the pull request on that branch), notes (what the body says about related pull
+            requests, three at most)}, left out when empty.
             symbols: {added, removed, changed, edited, more}   changed: the declaration line
             itself changed, with before and after on the first six when one line of each
             declares the name.
             edited: only lines inside it changed, comments not counted.
             testsAdded, testsEdited: test names, or titles such as it('...'), without helpers.
+            literals: {values, errors, keys} from code files, left out when empty.
+            values: [{file, before, after, line}] a number or string that changed on a line
+            that is otherwise the same. errors, keys: {added, removed} error names, and
+            strings or atoms shaped like a key or flag, that the change starts or stops using.
   watch     {\"checked\": n, \"items\": [{forge, repo, number, title, author, url, additions,
              deletions, topics}]}   topics: [{name, files, evidence: [{file, line?}]}]
   run, shadow replay
@@ -379,6 +388,9 @@ struct Described<'a> {
     head: &'a str,
     /// The first real paragraph of the PR body, or null when the body says nothing of its own.
     summary: Option<String>,
+    /// Left out when nothing ties the pull request to another one.
+    #[serde(skip_serializing_if = "stack::Stack::is_empty")]
+    stack: stack::Stack,
     #[serde(flatten)]
     facts: describe::Description,
 }
@@ -799,29 +811,40 @@ fn run() -> Result<(), String> {
     if cmd == "describe" {
         let r = pr_ref.ok_or("this command needs a PR reference")?;
         let rules = load_rules(watch_file)?;
-        let (pr, diff, body) = if bitbucket::is_ref(&r) {
+        let (pr, diff, body, below) = if bitbucket::is_ref(&r) {
             let target = bitbucket::parse_ref(&r)?;
             (
                 bitbucket::fetch_light(&target)?,
                 bitbucket::fetch_diff(&target),
                 bitbucket::fetch_description(&target),
+                None,
             )
         } else {
             let (owner, repo, number) = parse_ref(&r, &org)?;
+            let pr = fetch_one(&owner, &repo, number)?;
+            // A lookup that fails only leaves the number out.
+            let below = stack::stacked_base(&pr.base)
+                .and_then(|b| github::pr_on_branch(&owner, &repo, b).ok().flatten());
             (
-                fetch_one(&owner, &repo, number)?,
+                pr,
                 fetch_diff(&owner, &repo, number),
                 fetch_body(&owner, &repo, number),
+                below,
             )
         };
         // The diff facts are the point of describe, so a body that cannot be read only blanks the summary.
-        let summary = match body {
-            Ok(text) => summary::summarize(&text, &rules.template_prompts),
+        let (summary, mut stack) = match body {
+            Ok(text) => (
+                summary::summarize(&text, &rules.template_prompts),
+                stack::read(&pr.title, &text),
+            ),
             Err(e) => {
                 print_warnings(&[format!("the PR body was not read: {e}")]);
-                None
+                (None, stack::read(&pr.title, ""))
             }
         };
+        stack.base = stack::stacked_base(&pr.base).map(str::to_string);
+        stack.below = below;
         let facts = describe::describe(&pr.title, &diff.files()?, &rules);
         println!(
             "{}",
@@ -834,6 +857,7 @@ fn run() -> Result<(), String> {
                 url: &pr.url,
                 head: &pr.head,
                 summary,
+                stack,
                 facts,
             })?
         );

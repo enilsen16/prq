@@ -1,6 +1,7 @@
 //! Facts about what a pull request changes, read from its diff alone.
 
 use crate::diff::FileDiff;
+use crate::literals::Literals;
 use crate::watch::{Rules, TopicHit};
 use regex::Regex;
 use serde::Serialize;
@@ -80,6 +81,9 @@ pub struct Description {
     pub tests_added: Vec<String>,
     /// Tests declared on an unchanged line, with changed lines inside them.
     pub tests_edited: Vec<String>,
+    /// Values inside function bodies of code files. Left out when none is found.
+    #[serde(skip_serializing_if = "Literals::is_empty")]
+    pub literals: Literals,
     pub claim: Claim,
     pub topics: Vec<TopicHit>,
     /// True when at least one watch topic hit.
@@ -116,11 +120,57 @@ fn test_title() -> &'static Regex {
     })
 }
 
+/// A method of a class or an object, which has no keyword: `private async pay(order) {`.
+/// It is indented, and ends in an opening brace or, with a modifier, an opening parenthesis.
+fn method() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let modifier = r"(?:public|private|protected|static|readonly|override|async|abstract|get|set)\s+";
+        let name = r"([A-Za-z_$][A-Za-z0-9_$]*)";
+        Regex::new(&format!(
+            r"^\s+(?:(?:{modifier})*{name}\s*(?:<[^<>()]*>)?\([^()]*\)\s*(?::\s*[^{{=;]+?)?\s*\{{\s*$|(?:{modifier})+{name}\s*(?:<[^<>()]*>)?\(\s*$)"
+        ))
+        .expect("method pattern")
+    })
+}
+
+/// Words that open a block the way a method does.
+const NOT_METHODS: [&str; 16] = [
+    "if",
+    "for",
+    "while",
+    "switch",
+    "catch",
+    "function",
+    "return",
+    "else",
+    "do",
+    "try",
+    "with",
+    "match",
+    "when",
+    "unless",
+    "foreach",
+    "synchronized",
+];
+
+fn method_on(line: &str) -> Option<String> {
+    let c = method().captures(line)?;
+    let name = c.get(1).or(c.get(2))?.as_str();
+    // A query field inside a template string has the same shape, with variables or
+    // constants for arguments: `product(id: $id) {`, `price(context: { country: US }) {`.
+    static QUERY: OnceLock<Regex> = OnceLock::new();
+    let query = QUERY
+        .get_or_init(|| Regex::new(r":\s*\$|:\s*\{[^}]*:\s*[A-Z_]+\s*\}").expect("query pattern"));
+    (!NOT_METHODS.contains(&name) && !query.is_match(line)).then(|| name.to_string())
+}
+
 fn name_on(line: &str) -> Option<String> {
     declaration()
         .captures(line)
         .or_else(|| binding().captures(line))
         .map(|c| c[1].to_string())
+        .or_else(|| method_on(line))
 }
 
 fn title_on(line: &str) -> Option<String> {
@@ -167,7 +217,7 @@ fn line_of(name: &str, lines: &[String]) -> Option<String> {
 
 /// True for a line that declares a function, a type or a titled test, at any indent.
 pub fn is_declaration(line: &str) -> bool {
-    declaration().is_match(line) || test_title().is_match(line)
+    declaration().is_match(line) || test_title().is_match(line) || method_on(line).is_some()
 }
 
 fn declared(lines: &[String]) -> Vec<String> {
@@ -216,6 +266,7 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
     let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
     let mut edited = Vec::new();
     let (mut tests_added, mut tests_edited) = (Vec::new(), Vec::new());
+    let mut code = Vec::new();
 
     for f in files {
         let lines = f.added.len() + f.removed.len();
@@ -261,6 +312,7 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
                 tests_added.extend(new.into_iter().filter(|n| !old.contains(n)));
             }
             "code" => {
+                code.push((f.path.as_str(), f.added.as_slice(), f.removed.as_slice()));
                 changed.extend(new.iter().filter(|n| old.contains(n)).map(rewritten));
                 added.extend(new.iter().filter(|n| !old.contains(n)).map(symbol));
                 removed.extend(old.iter().filter(|n| !new.contains(n)).map(symbol));
@@ -319,6 +371,7 @@ pub fn describe(title: &str, files: &[FileDiff], rules: &Rules) -> Description {
         },
         tests_added,
         tests_edited,
+        literals: crate::literals::read(&code),
         claim: claim(title),
         watch: !topics.is_empty(),
         topics,
@@ -444,6 +497,37 @@ diff --git a/README.md b/README.md
             assert!(is_declaration(line), "{line}");
         }
         assert!(!is_declaration("    public $total = 0;"));
+    }
+
+    #[test]
+    fn a_class_method_without_a_keyword_is_a_declaration() {
+        for (line, name) in [
+            (
+                "  private async addFees(order: Order): Promise<void> {",
+                "addFees",
+            ),
+            ("  total(items) {", "total"),
+            ("  static of<T>(value: T): Box<T> {", "of"),
+            ("  private async addFeesAndMarkPaid(", "addFeesAndMarkPaid"),
+            ("  constructor(private readonly db: Db) {", "constructor"),
+            ("  retry(opts: { times: number }) {", "retry"),
+        ] {
+            assert_eq!(name_on(line).as_deref(), Some(name), "{line}");
+        }
+        for line in [
+            "    if (ready) {",
+            "    } else if (ready) {",
+            "    for (const x of xs) {",
+            "    describe('cart', () => {",
+            "    await save(order);",
+            "    save(",
+            "total(items) {",
+            "        product(id: $id) {",
+            "              contextualPricing(context: { country: US }) {",
+            "    go func() {",
+        ] {
+            assert_eq!(name_on(line), None, "{line}");
+        }
     }
 
     #[test]
