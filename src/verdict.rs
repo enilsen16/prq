@@ -118,6 +118,8 @@ mod tests {
     fn answers(flags: &[(&str, bool)]) -> JudgeState {
         JudgeState::Answered(Answers {
             flags: flags.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            runs: 1,
+            votes: flags.iter().map(|(_, v)| u32::from(*v)).collect(),
             evidence: Vec::new(),
             summary: "s".into(),
         })

@@ -164,7 +164,8 @@ output
             {checked, skipped, judged, verdicts: {verdict: n}, reasons: {code: n},
              judgeFailures, inputTokens, outputTokens, log}
   log line  {time, source (run|replay), repo, number, url, title, author, head, verdict,
-             reasons, risk: [code] | null, topics, judge: {answers: {key: bool}, evidence, summary} | null,
+             reasons, risk: [code] | null, topics, judge: {answers: {key: bool}, runs, votes: {key: n}
+             (how many of the runs said yes), evidence, summary} | null,
              judgeError, model, inputTokens, outputTokens, judgeRetries (calls sent again after
              a throttle or network error), judgeSeconds, rules (hash of the rule file)}
   shadow report

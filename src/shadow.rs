@@ -550,6 +550,8 @@ new file mode 100644
             Ok(Asked {
                 result: Ok(Answers {
                     flags: vec![("pricing".into(), pricing)],
+                    runs: 1,
+                    votes: vec![u32::from(pricing)],
                     evidence: vec![],
                     summary: "Adds shipping to the total.".into(),
                 }),

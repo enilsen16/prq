@@ -63,6 +63,10 @@ pub struct Judge {
 pub struct Answers {
     /// One answer per question, in the order the questions were asked.
     pub flags: Vec<(String, bool)>,
+    /// How many runs gave an answer. A flag is true when any of them said yes.
+    pub runs: u32,
+    /// How many runs said yes to each question, in the order of `flags`.
+    pub votes: Vec<u32>,
     pub evidence: Vec<String>,
     pub summary: String,
 }
@@ -74,7 +78,15 @@ impl Serialize for Answers {
             .iter()
             .map(|(k, v)| (k.clone(), Value::Bool(*v)))
             .collect();
-        json!({"answers": flags, "evidence": self.evidence, "summary": self.summary}).serialize(s)
+        let votes: serde_json::Map<String, Value> = self
+            .flags
+            .iter()
+            .zip(&self.votes)
+            .map(|((k, _), n)| (k.clone(), json!(n)))
+            .collect();
+        json!({"answers": flags, "runs": self.runs, "votes": votes,
+               "evidence": self.evidence, "summary": self.summary})
+        .serialize(s)
     }
 }
 
@@ -315,6 +327,8 @@ impl Judge {
 fn join(runs: Vec<Answers>) -> Answers {
     let mut joined = Answers {
         flags: Vec::new(),
+        runs: runs.len() as u32,
+        votes: Vec::new(),
         evidence: Vec::new(),
         summary: String::new(),
     };
@@ -327,9 +341,15 @@ fn join(runs: Vec<Answers>) -> Answers {
             joined.summary = run.summary;
         }
         for (key, yes) in run.flags {
-            match joined.flags.iter_mut().find(|(k, _)| *k == key) {
-                Some(flag) => flag.1 |= yes,
-                None => joined.flags.push((key, yes)),
+            match joined.flags.iter().position(|(k, _)| *k == key) {
+                Some(at) => {
+                    joined.flags[at].1 |= yes;
+                    joined.votes[at] += u32::from(yes);
+                }
+                None => {
+                    joined.flags.push((key, yes));
+                    joined.votes.push(u32::from(yes));
+                }
             }
         }
         for e in run.evidence {
@@ -411,6 +431,8 @@ fn parse_answer(reply: &Reply, keys: &[&str]) -> Result<Answers, String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Answers {
+        runs: 1,
+        votes: flags.iter().map(|(_, yes)| u32::from(*yes)).collect(),
         flags,
         evidence: raw
             .evidence
@@ -476,6 +498,8 @@ mod tests {
     fn run(money: bool, inventory: bool, summary: &str) -> Answers {
         Answers {
             flags: vec![("money".into(), money), ("inventory".into(), inventory)],
+            runs: 1,
+            votes: vec![u32::from(money), u32::from(inventory)],
             evidence: vec![format!("e: {summary}")],
             summary: summary.into(),
         }
@@ -492,6 +516,7 @@ mod tests {
             a.flags,
             vec![("money".to_string(), true), ("inventory".to_string(), true)]
         );
+        assert_eq!((a.runs, a.votes.clone()), (3, vec![1, 1]));
         assert_eq!(a.summary, "two");
         assert_eq!(a.evidence, vec!["e: one", "e: two", "e: three"]);
     }
@@ -672,6 +697,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&a).unwrap(),
             json!({"answers": {"money": true, "inventory": false},
+                   "runs": 1, "votes": {"money": 1, "inventory": 0},
                    "evidence": ["money: shop/price.go: doubles the price"],
                    "summary": "Prices double."})
         );
