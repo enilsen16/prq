@@ -174,7 +174,8 @@ output
                    wait-author | draft                          (the author acts)
   item.waitingOn   viewer | reviewer | author
   item.reasonCode  draft | conflicts | ci-red | ci-pending | changes-requested | open-threads
-                   approved | no-review | head-moved | reviewed-at-head
+                   approved | no-review | head-moved | reviewed-at-head | threads-answered
+                   (open threads are all that holds the PR and the author wrote last on each)
                    changes-request-stale
   item.blockedBy   reviewers whose change request still blocks the merge
     item.mergeState  GitHub's verdict (CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE). Only `prq pr` returns it:

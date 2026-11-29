@@ -489,6 +489,16 @@ fn blocker(p: &Pr) -> Option<(&'static str, String)> {
         .map(|b| (b.code, b.text))
 }
 
+/// True when open threads are all that holds the PR and the author wrote the last comment
+/// of each one, so a reviewer has the next move.
+fn threads_answered(p: &Pr) -> bool {
+    blocker(p).is_some_and(|(code, _)| code == "open-threads")
+        && !p.thread_replies.is_empty()
+        && p.thread_replies
+            .iter()
+            .all(|r| r.author.eq_ignore_ascii_case(&p.author))
+}
+
 /// Every reason the PR cannot be approved yet, strict ones included.
 pub fn not_ready(p: &Pr) -> Vec<&'static str> {
     blockers(p).into_iter().map(|b| b.code).collect()
@@ -503,8 +513,15 @@ pub fn classify(pr: Pr, me: &str) -> Item {
         classify_mine(&pr, me)
     } else if pr.decision == "APPROVED" {
         (Turn::WaitAuthor, "approved", "approved, not merged".into())
-    } else if let Some((code, text)) = blocker(&pr) {
+    } else if let Some((code, text)) = blocker(&pr).filter(|_| !threads_answered(&pr)) {
         (Turn::WaitAuthor, code, text)
+    } else if let Some(r) = last_review(&pr, me).filter(|_| threads_answered(&pr)) {
+        last_reviewed_sha = Some(r.commit);
+        (
+            Turn::Rereview,
+            "threads-answered",
+            "the author answered every open thread".into(),
+        )
     } else {
         match last_review(&pr, me) {
             None => (Turn::Review, "no-review", "no review from you".into()),
@@ -868,6 +885,51 @@ mod tests {
             ..pr("peer")
         };
         assert_eq!(turn(p), Turn::WaitAuthor);
+    }
+
+    fn replies(authors: &[&str]) -> Vec<Reply> {
+        authors
+            .iter()
+            .map(|a| Reply {
+                author: a.to_string(),
+                bot: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn open_threads_the_author_answered_are_the_reviewers_turn() {
+        let answered = |reviews| Pr {
+            reviews,
+            open_threads: 2,
+            thread_replies: replies(&["peer", "Peer"]),
+            ..pr("peer")
+        };
+        let it = classify(answered(rev(ME, HEAD)), ME);
+        assert_eq!(
+            (it.turn, it.reason_code),
+            (Turn::Rereview, "threads-answered")
+        );
+        assert_eq!(turn(answered(Vec::new())), Turn::Review);
+    }
+
+    #[test]
+    fn open_threads_stay_the_authors_turn_while_one_waits_or_another_blocker_stands() {
+        let base = || Pr {
+            reviews: rev(ME, HEAD),
+            open_threads: 2,
+            thread_replies: replies(&["peer", "ana"]),
+            ..pr("peer")
+        };
+        assert_eq!(turn(base()), Turn::WaitAuthor);
+        assert_eq!(
+            turn(Pr {
+                thread_replies: replies(&["peer", "peer"]),
+                ci: "FAILURE".into(),
+                ..base()
+            }),
+            Turn::WaitAuthor
+        );
     }
 
     #[test]
