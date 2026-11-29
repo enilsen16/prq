@@ -48,12 +48,28 @@ pub struct Comment {
     pub at: String,
 }
 
-/// Who wrote the last comment of an unresolved review thread.
+/// Who spoke last on an unresolved review thread.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reply {
     pub author: String,
     /// True for anything but a person's account: an app, or a deleted account.
     pub bot: bool,
+    /// The comments before the last one, newest first.
+    pub earlier: Vec<Reply>,
+}
+
+impl Reply {
+    /// A bot that replies after a person does not take the last word from them,
+    /// because the person's answer still waits for another person.
+    pub fn settle(&mut self) {
+        if !self.bot {
+            return;
+        }
+        if let Some(person) = self.earlier.iter().find(|r| !r.bot) {
+            self.author = person.author.clone();
+            self.bot = false;
+        }
+    }
 }
 
 /// One commit of the PR's own, which leaves out what the base already has.
@@ -137,6 +153,10 @@ impl Pr {
         }
         for r in &mut self.thread_replies {
             r.bot = r.bot || pattern.is_match(&r.author);
+            for c in &mut r.earlier {
+                c.bot = c.bot || pattern.is_match(&c.author);
+            }
+            r.settle();
         }
     }
 
@@ -701,16 +721,49 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_that_replies_after_a_person_leaves_the_last_word_with_the_person() {
+        let say = |author: &str, bot: bool| Reply {
+            author: author.into(),
+            bot,
+            ..Default::default()
+        };
+        let mut p = pr("me");
+        p.thread_replies = vec![
+            Reply {
+                earlier: vec![
+                    say("Review-Helper", false),
+                    say("ana", false),
+                    say("ben", false),
+                ],
+                ..say("lint", true)
+            },
+            Reply {
+                earlier: vec![say("lint", true)],
+                ..say("lint", true)
+            },
+        ];
+        p.mark_bots(&regex::Regex::new("(?i)helper").unwrap());
+        let last: Vec<(&str, bool)> = p
+            .thread_replies
+            .iter()
+            .map(|r| (r.author.as_str(), r.bot))
+            .collect();
+        assert_eq!(last, vec![("ana", false), ("lint", true)]);
+    }
+
+    #[test]
     fn a_thread_reply_by_a_login_that_matches_the_bot_pattern_is_a_bot() {
         let mut p = pr("me");
         p.thread_replies = vec![
             Reply {
                 author: "Review-Helper".into(),
                 bot: false,
+                ..Default::default()
             },
             Reply {
                 author: "ana".into(),
                 bot: false,
+                ..Default::default()
             },
         ];
         p.mark_bots(&regex::Regex::new("(?i)helper").unwrap());
@@ -893,6 +946,7 @@ mod tests {
             .map(|a| Reply {
                 author: a.to_string(),
                 bot: false,
+                ..Default::default()
             })
             .collect()
     }

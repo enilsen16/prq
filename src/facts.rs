@@ -1071,6 +1071,7 @@ mod tests {
         let reply = |author: &str, bot: bool| Reply {
             author: author.into(),
             bot,
+            ..Default::default()
         };
         let replies = [
             reply("ana", false),
@@ -1108,6 +1109,7 @@ mod tests {
         p.thread_replies = vec![Reply {
             author: "ana".into(),
             bot: false,
+            ..Default::default()
         }];
         p.requested_teams = vec!["core".into()];
         let mut d = mine(2, "d", "main");
@@ -1121,14 +1123,17 @@ mod tests {
             Reply {
                 author: "ana".into(),
                 bot: false,
+                ..Default::default()
             },
             Reply {
                 author: "ben".into(),
                 bot: false,
+                ..Default::default()
             },
             Reply {
                 author: "lint".into(),
                 bot: true,
+                ..Default::default()
             },
         ];
         let mut items: Vec<Item> = vec![p, d, theirs]

@@ -677,7 +677,7 @@ pub fn fetch_stats(found: &[Found]) -> Result<Vec<Value>, String> {
 
 /// Only what the count of threads that wait on the viewer needs: who wrote the last comment of each thread.
 const THREAD_FIELDS: &str =
-    "id reviewThreads(first:100){nodes{isResolved comments(last:1){nodes{author{login __typename}}}}}";
+    "id reviewThreads(first:100){nodes{isResolved comments(last:5){nodes{author{login __typename}}}}}";
 
 /// The PR's own commits, which leave out what the base has, newest last. A merge has two parents.
 const OWN_COMMIT_FIELDS: &str = "id commits(last:50){nodes{commit{oid parents{totalCount}}}}";
@@ -690,12 +690,27 @@ fn replies_of(node: &Value) -> Vec<Reply> {
         .flatten()
         .filter(|t| t["isResolved"] != true)
         .map(|t| {
-            let author = &t["comments"]["nodes"][0]["author"];
-            Reply {
-                author: author["login"].as_str().unwrap_or_default().to_string(),
-                // Anything but a person's account is no one to wait for. A deleted account has no type.
-                bot: author["__typename"] != "User",
-            }
+            let mut newest_first = t["comments"]["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .rev()
+                .map(|c| Reply {
+                    author: c["author"]["login"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    // Anything but a person's account is no one to wait for. A deleted account has no type.
+                    bot: c["author"]["__typename"] != "User",
+                    earlier: Vec::new(),
+                });
+            let mut last = newest_first.next().unwrap_or(Reply {
+                bot: true,
+                ..Reply::default()
+            });
+            last.earlier = newest_first.collect();
+            last.settle();
+            last
         })
         .collect()
 }
@@ -1137,9 +1152,27 @@ mod fetch_tests {
     }
 
     #[test]
+    fn the_author_keeps_the_last_word_when_a_bot_replies_after_them() {
+        let who = |login: &str, kind: &str| serde_json::json!({"author": {"login": login, "__typename": kind}});
+        let node = serde_json::json!({"reviewThreads": {"nodes": [
+            {"isResolved": false, "comments": {"nodes": [who("lint", "Bot"), who("ana", "User"), who("lint", "Bot")]}},
+            {"isResolved": false, "comments": {"nodes": [who("lint", "Bot")]}},
+            {"isResolved": true, "comments": {"nodes": [who("ben", "User")]}},
+        ]}});
+        let last: Vec<(String, bool)> = replies_of(&node)
+            .into_iter()
+            .map(|r| (r.author, r.bot))
+            .collect();
+        assert_eq!(
+            last,
+            vec![("ana".to_string(), false), ("lint".to_string(), true)]
+        );
+    }
+
+    #[test]
     fn the_extra_query_asks_for_the_last_comment_of_threads_and_the_parent_count_of_commits() {
         let q = nodes_query_for(&["A1"], THREAD_FIELDS).unwrap();
-        assert!(q.contains("comments(last:1)") && q.contains("author{login __typename}"));
+        assert!(q.contains("comments(last:5)") && q.contains("author{login __typename}"));
         assert!(!q.contains("body"), "the text of a comment is not needed");
         let q = nodes_query_for(&["A1"], OWN_COMMIT_FIELDS).unwrap();
         assert!(q.contains("parents{totalCount}") && q.contains("commits(last:50)"));

@@ -255,6 +255,7 @@ mod tests {
         low.thread_replies = vec![crate::classify::Reply {
             author: "ana".into(),
             bot: false,
+            ..Default::default()
         }];
         low.open_threads = 1;
         let mut high = mine(2, "b", "a");
