@@ -630,6 +630,40 @@ pub fn fetch_diff_at(owner: &str, repo: &str, base: &str, sha: &str) -> DiffFetc
     ]))
 }
 
+/// A PR's change as a commit saw it and as the head has it, both against `base`. The two
+/// reads run at once. None when either one cannot be read.
+pub fn change_then_and_now(
+    url: &str,
+    base: &str,
+    sha: &str,
+) -> Option<(Vec<crate::diff::FileDiff>, Vec<crate::diff::FileDiff>)> {
+    let (owner, name, number) = parse_ref(url, "").ok()?;
+    let (then, now) = std::thread::scope(|s| {
+        let then = s.spawn(|| fetch_diff_at(&owner, &name, base, sha).files());
+        let now = fetch_diff(&owner, &name, number).files();
+        (then.join(), now)
+    });
+    Some((then.ok()?.ok()?, now.ok()?))
+}
+
+/// Reads what changed since the review on each re-review. A head that only a rebase or a merge
+/// of the base moved names the reviewed commit in `same_change_as`, and any other head lists its
+/// files in `since_review`. A diff that cannot be read leaves the PR a re-review with neither.
+pub fn fetch_since_review(prs: &mut [Pr], me: &str) {
+    let found = parallel_map(prs, 4, |p| {
+        let sha = crate::classify::rereview_commit(p, me)?;
+        let (then, now) = change_then_and_now(&p.url, &p.base, &sha)?;
+        Some((sha, crate::diff::since_review(&then, &now)))
+    });
+    for (p, found) in prs.iter_mut().zip(found) {
+        match found.ok().flatten() {
+            Some((sha, since)) if since.is_empty() => p.same_change_as = Some(sha),
+            Some((_, since)) => p.since_review = Some(since),
+            None => {}
+        }
+    }
+}
+
 /// The HTTP status `gh` names in an error, such as 422 in "Validation Failed (HTTP 422)".
 fn http_status(err: &str) -> Option<u16> {
     let (_, rest) = err.split_once("HTTP ")?;
