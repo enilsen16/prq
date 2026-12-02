@@ -41,33 +41,29 @@ fn runs(lines: impl IntoIterator<Item = u32>) -> Vec<[u32; 2]> {
 /// against the base. Lines are matched in order by their text, so a rebase that only
 /// moves them leaves nothing.
 pub fn since_review(then: &[FileDiff], now: &[FileDiff]) -> Vec<Since> {
-    let mut out = Vec::new();
-    for f in now {
-        let empty = FileDiff::default();
-        let old = then.iter().find(|g| g.path == f.path).unwrap_or(&empty);
-        let (gone, new) = unmatched(&old.added, &f.added);
-        let (kept, dropped) = unmatched(&old.removed, &f.removed);
-        let lines = gone.len() + new.len() + kept.len() + dropped.len();
-        if lines > 0 {
-            out.push(Since {
+    let empty = FileDiff::default();
+    let only_then = then
+        .iter()
+        .filter(|g| !now.iter().any(|f| f.path == g.path));
+    now.iter()
+        .chain(only_then)
+        .filter_map(|f| {
+            let (old, cur) = (find(then, &f.path, &empty), find(now, &f.path, &empty));
+            let (gone, new) = unmatched(&old.added, &cur.added);
+            let (kept, dropped) = unmatched(&old.removed, &cur.removed);
+            let lines = gone.len() + new.len() + kept.len() + dropped.len();
+            (lines > 0).then(|| Since {
                 path: f.path.clone(),
                 lines,
-                new_lines: runs(new.iter().filter_map(|&j| f.added_at.get(j).copied())),
-            });
-        }
-    }
-    for g in then
-        .iter()
-        .filter(|g| !now.iter().any(|f| f.path == g.path))
-        .filter(|g| !g.added.is_empty() || !g.removed.is_empty())
-    {
-        out.push(Since {
-            path: g.path.clone(),
-            lines: g.added.len() + g.removed.len(),
-            new_lines: Vec::new(),
-        });
-    }
-    out
+                new_lines: runs(new.iter().filter_map(|&j| cur.added_at.get(j).copied())),
+            })
+        })
+        .collect()
+}
+
+/// The file at `path`, or `empty` when the diff does not touch it.
+fn find<'a>(files: &'a [FileDiff], path: &str, empty: &'a FileDiff) -> &'a FileDiff {
+    files.iter().find(|f| f.path == path).unwrap_or(empty)
 }
 
 /// Past this many cells the middle of two line lists is not matched line by line:
@@ -75,6 +71,7 @@ pub fn since_review(then: &[FileDiff], now: &[FileDiff]) -> Vec<Since> {
 const MAX_CELLS: usize = 4_000_000;
 
 /// The indexes in `a` and in `b` that a longest in-order match of equal lines leaves out.
+/// The common start and end are trimmed first, which is all a rebase leaves.
 fn unmatched(a: &[String], b: &[String]) -> (Vec<usize>, Vec<usize>) {
     let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[pre..], &b[pre..]);
@@ -84,10 +81,15 @@ fn unmatched(a: &[String], b: &[String]) -> (Vec<usize>, Vec<usize>) {
         .zip(b.iter().rev())
         .take_while(|(x, y)| x == y)
         .count();
-    let (a, b) = (&a[..a.len() - suf], &b[..b.len() - suf]);
+    let (out_a, out_b) = unmatched_middle(&a[..a.len() - suf], &b[..b.len() - suf]);
+    let shift = |v: Vec<usize>| v.into_iter().map(|i| i + pre).collect();
+    (shift(out_a), shift(out_b))
+}
+
+fn unmatched_middle(a: &[String], b: &[String]) -> (Vec<usize>, Vec<usize>) {
     let (n, m) = (a.len(), b.len());
     if n.saturating_mul(m) > MAX_CELLS {
-        return ((pre..pre + n).collect(), (pre..pre + m).collect());
+        return ((0..n).collect(), (0..m).collect());
     }
     // t[i][j] is the length of the longest match of a[i..] and b[j..].
     let w = m + 1;
@@ -108,15 +110,15 @@ fn unmatched(a: &[String], b: &[String]) -> (Vec<usize>, Vec<usize>) {
             i += 1;
             j += 1;
         } else if t[(i + 1) * w + j] >= t[i * w + j + 1] {
-            out_a.push(pre + i);
+            out_a.push(i);
             i += 1;
         } else {
-            out_b.push(pre + j);
+            out_b.push(j);
             j += 1;
         }
     }
-    out_a.extend((i..n).map(|i| pre + i));
-    out_b.extend((j..m).map(|j| pre + j));
+    out_a.extend(i..n);
+    out_b.extend(j..m);
     (out_a, out_b)
 }
 
