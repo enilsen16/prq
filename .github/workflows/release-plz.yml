@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # release-plz looks up the PR behind each commit, even on a direct push.
+      pull-requests: read
     steps:
       - uses: actions/checkout@v6
         with:
