@@ -2,7 +2,7 @@
 
 `prq` tells a coding agent whose turn each pull request is and what a pull request changes.
 
-It is made for tools, not for people. Each command answers one question, prints JSON on stdout, and exits. `prq --help` describes every command and every output field, so an agent needs no other instructions. An error goes to stderr as one `prq: <message>` line, with exit status 1. A refused `prq approve` exits with status 2. `prq list` puts its warnings, such as a named pull request that is closed, in the JSON `warnings` list.
+It is made for agents, not for people, and it has no human output mode. Each command answers one question, prints JSON on stdout, and exits. `prq --help` describes every command and every output field, so an agent needs no other instructions. Errors and warnings are JSON too, see Errors.
 
 ## What it does
 
@@ -101,6 +101,24 @@ Each item also carries `freshReviewers`, `waitsOnApproval`, `threadsWaitingOnMe`
 On other people's pull requests, `threadsWaitingOnAuthor` counts the unresolved threads that wait on the author, and `threadsAnsweredByAuthor` counts the ones where the author wrote last.
 
 A merge from the base or from a lower pull request of a stack is not new work: it does not make a reviewer's last review stale, and it does not restart the wait after a nudge.
+
+### Errors
+
+stderr holds only JSON lines. A warning is `{"warning": "..."}`. A failed run prints nothing on stdout, and the last line on stderr is:
+
+```json
+{"error": {"code": "auth", "message": "gh api: gh: Bad credentials (HTTP 401)", "hint": "the gh sign-in is missing or lacks access: check `gh auth status`", "retryable": false}}
+```
+
+| `code` | Exit | Meaning |
+|---|---|---|
+| `usage` | 2 | A flag, argument or setting is wrong. Fix the call. |
+| `auth` | 3 | `gh`, `bb` or the judge key is missing or lacks access. `hint` names the check. |
+| `retry` | 4 | A rate limit, a 5xx or a network error. `retryable` is true. |
+| `refused` | 5 | `prq approve` did not approve. A GitHub refusal also prints the approve JSON on stdout. |
+| `failed` | 1 | Anything else. |
+
+`prq list` also puts its warnings, such as a named pull request that is closed, in the JSON `warnings` list. A warning never changes the exit status.
 
 ## Watch rules
 

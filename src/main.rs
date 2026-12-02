@@ -4,6 +4,7 @@ mod classify;
 mod describe;
 mod diff;
 mod facts;
+mod fail;
 mod github;
 mod judge;
 mod literals;
@@ -21,6 +22,7 @@ mod verdict;
 mod watch;
 
 use classify::{classify, Forge, Item, Pr, Turn};
+use fail::Failure;
 use github::{
     fetch_body, fetch_diff, fetch_extras, fetch_named, fetch_one, fetch_prs, fetch_stats, gh,
     parse_ref, search_authors, team_members, DiffFetch, HEAD_FIELDS, ID_FIELDS,
@@ -47,7 +49,7 @@ commands
                        review and to approval, review posts, threads and commits per
                        PR, reverts, and open PRs behind a change request. GitHub only.
   approve <ref>        approve one PR at its head commit, only when its turn is approve.
-                       Without --yes it reports what it would do. Exit status 2 when refused.
+                       Without --yes it reports what it would do. Exit status 5 when refused.
                        GitHub only: a Bitbucket reference is refused and nothing is called.
 
 shadow approver (GitHub only, records what it would approve, never writes to GitHub)
@@ -121,7 +123,6 @@ flags
                        so their reviews do not move a PR toward approval (env PRQ_BOT_PATTERN)
   --turn a,b           keep only these turns
   --waiting-on WHO     keep only viewer, reviewer or author
-  --table              print a table for a person instead of JSON
   --since YYYY-MM-DD   watch, shadow replay, stats: look at PRs merged on or after this
                        date. stats defaults to seven days ago.
   --append PATH        stats: also append the output as one line to this file
@@ -242,7 +243,17 @@ output
                    settles after --settle-minutes. Pending checks never settle
   item.headCommittedAt   when the head commit was made (GitHub)
 
-exit status: 0 on success, 1 on error (message on stderr)";
+errors
+  stderr holds only JSON lines. A warning is {\"warning\": text}. A failed run ends stderr with
+    {\"error\": {code, message, hint: string | null, retryable: bool}}
+  and prints nothing on stdout.
+  code and exit status:
+    usage    2  a flag, argument or setting is wrong. Fix the call; hint points at --help
+    auth     3  gh, bb or the judge key is missing or lacks access. hint names the check
+    retry    4  a rate limit, a 5xx or a network error. retryable is true: run it again later
+    refused  5  approve would not approve. A GitHub refusal also prints the approve JSON
+    failed   1  anything else
+  0 is success. A warning never changes the exit status: list puts it in warnings.";
 
 #[derive(Serialize)]
 struct Listing<'a> {
@@ -278,42 +289,12 @@ fn load_gated(org: &str, slugs: &str, settings: &mut facts::Settings) -> Result<
     Ok(())
 }
 
-fn age(created: &str) -> String {
-    let now = time::now_secs();
-    match time::epoch(created) {
-        Some(t) if now - t < 48 * 3_600 => format!("{}h", (now - t).max(0) / 3_600),
-        Some(t) => format!("{}d", (now - t) / 86_400),
-        None => "?".into(),
-    }
-}
-
 /// Cuts `s` to at most `n` characters, marking a cut with an ellipsis.
 pub(crate) fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         return s.to_string();
     }
     s.chars().take(n - 1).chain(std::iter::once('…')).collect()
-}
-
-fn print_table(items: &[Item]) {
-    for t in Turn::ALL {
-        let rows: Vec<&Item> = items.iter().filter(|i| i.turn == t).collect();
-        if rows.is_empty() {
-            continue;
-        }
-        println!("\n{} ({})", t.title(), rows.len());
-        for i in rows {
-            println!(
-                "  {:<30} {:>5}  {:>4}  {:<14} {:<30} {}",
-                format!("{}#{}", i.pr.repo, i.pr.number),
-                i.pr.size(),
-                age(&i.pr.created),
-                i.pr.author,
-                clip(&i.reason, 30),
-                clip(&i.pr.title, 60)
-            );
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -359,7 +340,7 @@ fn approve(owner: &str, repo: &str, item: &Item, yes: bool) -> Result<(), String
         })?
     );
     if refused.is_some() {
-        std::process::exit(2);
+        std::process::exit(fail::Code::Refused.exit());
     }
     Ok(())
 }
@@ -541,7 +522,7 @@ fn judge_file(rules: &watch::Rules, path: &str) -> Result<JudgeOut, String> {
 
 fn print_warnings(warnings: &[String]) {
     for w in warnings {
-        eprintln!("prq: warning: {w}");
+        eprintln!("{}", serde_json::json!({ "warning": w }));
     }
 }
 
@@ -626,16 +607,12 @@ fn finish(
     item
 }
 
-fn show(item: &Item, table: bool) -> Result<(), String> {
-    if table {
-        print_table(std::slice::from_ref(item));
-    } else {
-        println!("{}", to_json(item)?);
-    }
+fn show(item: &Item) -> Result<(), String> {
+    println!("{}", to_json(item)?);
     Ok(())
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), Failure> {
     let mut args = std::env::args().skip(1).peekable();
     let mut cmd = "list".to_string();
     if let Some(a) = args.peek() {
@@ -648,7 +625,7 @@ fn run() -> Result<(), String> {
     let mut repos = std::env::var("PRQ_REPOS").unwrap_or_default();
     let mut bb_repos = std::env::var("PRQ_BITBUCKET_REPOS").unwrap_or_default();
     let mut bb_team = std::env::var("PRQ_BITBUCKET_TEAM").unwrap_or_default();
-    let (mut turns, mut waiting_on, mut table) = (Vec::<String>::new(), None::<String>, false);
+    let (mut turns, mut waiting_on) = (Vec::<String>::new(), None::<String>);
     let mut pr_ref = None;
     let mut yes = false;
     let (mut since, mut watch_file, mut all) = (None::<String>, None::<String>, false);
@@ -669,146 +646,158 @@ fn run() -> Result<(), String> {
             .ok()
             .filter(|v| !v.is_empty()),
     };
-    if let Ok(v) = std::env::var("PRQ_ROUND_CAP") {
-        settings.round_cap = facts::Settings::number("PRQ_ROUND_CAP", &v)? as u64;
-    }
-    if let Ok(v) = std::env::var("PRQ_SETTLE_MINUTES") {
-        settings.settle_minutes = facts::Settings::number("PRQ_SETTLE_MINUTES", &v)?;
-    }
     let mut append = None::<String>;
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--org" => org = args.next().ok_or("--org needs a value")?,
-            "--repos" => repos = args.next().ok_or("--repos needs a value")?,
-            "--team" => team = args.next().ok_or("--team needs a value")?,
-            "--bitbucket-repos" => {
-                bb_repos = args.next().ok_or("--bitbucket-repos needs a value")?
-            }
-            "--bitbucket-team" => bb_team = args.next().ok_or("--bitbucket-team needs a value")?,
-            "--turn" => {
-                let v = args.next().ok_or("--turn needs a value")?;
-                turns = v.split(',').map(|s| s.trim().to_string()).collect();
-                if let Some(bad) = turns
-                    .iter()
-                    .find(|t| !Turn::ALL.iter().any(|k| k.name() == t.as_str()))
-                {
-                    return Err(format!("unknown turn {bad}"));
-                }
-            }
-            "--waiting-on" => {
-                let v = args.next().ok_or("--waiting-on needs a value")?;
-                if !["viewer", "reviewer", "author"].contains(&v.as_str()) {
-                    return Err(format!("unknown --waiting-on {v}"));
-                }
-                waiting_on = Some(v);
-            }
-            "--settle-minutes" => {
-                let v = args.next().ok_or("--settle-minutes needs a number")?;
-                settings.settle_minutes = facts::Settings::number("--settle-minutes", &v)?;
-            }
-            "--review-state" => {
-                dirs.review = Some(args.next().ok_or("--review-state needs a directory")?)
-            }
-            "--author-state" => {
-                dirs.author = Some(args.next().ok_or("--author-state needs a directory")?)
-            }
-            "--round-cap" => {
-                let v = args.next().ok_or("--round-cap needs a number")?;
-                settings.round_cap = facts::Settings::number("--round-cap", &v)? as u64;
-            }
-            "--large" => {
-                let v = args.next().ok_or("--large needs a number")?;
-                settings.large = facts::Settings::number("--large", &v)? as u64;
-            }
-            "--claim-hours" => {
-                let v = args.next().ok_or("--claim-hours needs a number")?;
-                settings.claim_hours = facts::Settings::number("--claim-hours", &v)?;
-            }
-            "--nudge-hours" => {
-                let v = args.next().ok_or("--nudge-hours needs a number")?;
-                settings.nudge_hours = facts::Settings::number("--nudge-hours", &v)? as u64;
-            }
-            "--bot-pattern" => {
-                bot_pattern = Some(args.next().ok_or("--bot-pattern needs a regex")?)
-            }
-            "--named" => {
-                let v = args.next().ok_or("--named needs PR references")?;
-                named = v.split(',').map(|r| r.trim().to_string()).collect();
-            }
-            "--units" => units = true,
-            "--gated-teams" => gated = args.next().ok_or("--gated-teams needs team names")?,
-            "--table" => table = true,
-            "--yes" => yes = true,
-            "--all" => all = true,
-            "--append" => append = Some(args.next().ok_or("--append needs a path")?),
-            "--since" => since = Some(args.next().ok_or("--since needs a date")?),
-            "--watch-file" => watch_file = Some(args.next().ok_or("--watch-file needs a path")?),
-            "--once" => once = true,
-            "--log" => log = Some(args.next().ok_or("--log needs a path")?),
-            "--diff-file" => diff_file = Some(args.next().ok_or("--diff-file needs a path")?),
-            "--limit" => {
-                let v = args.next().ok_or("--limit needs a number")?;
-                limit = Some(
-                    v.parse()
-                        .map_err(|_| format!("--limit {v} is not a number"))?,
-                );
-            }
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            other
-                if ["pr", "approve", "describe"].contains(&cmd.as_str())
-                    && pr_ref.is_none()
-                    && !other.starts_with('-') =>
-            {
-                pr_ref = Some(other.to_string())
-            }
-            other if cmd == "shadow" && sub.is_none() && !other.starts_with('-') => {
-                sub = Some(other.to_string())
-            }
-            other => return Err(format!("unknown argument {other} (see prq --help)")),
+    let mut help = false;
+    // Every error up to here is the caller's to fix: a flag, an argument or a setting.
+    let parsed = (|| -> Result<(), String> {
+        if let Ok(v) = std::env::var("PRQ_ROUND_CAP") {
+            settings.round_cap = facts::Settings::number("PRQ_ROUND_CAP", &v)? as u64;
         }
-    }
-    if let Some(p) = &bot_pattern {
-        settings.bots = Some(
-            regex::RegexBuilder::new(p)
-                .case_insensitive(true)
-                .build()
-                .map_err(|e| format!("--bot-pattern is not a regex: {e}"))?,
-        );
-    }
-    for r in named.iter().filter(|r| !r.is_empty()) {
-        let (o, name, n) = parse_ref(r, &org)?;
-        settings.named.insert(format!("{o}/{name}#{n}"));
-    }
-    if ![
-        "list", "next", "pr", "approve", "describe", "watch", "run", "shadow", "judge", "stats",
-    ]
-    .contains(&cmd.as_str())
-    {
-        return Err(format!("unknown command {cmd} (see prq --help)"));
-    }
-    if units && (cmd != "list" || table) {
-        return Err("--units goes with list and prints JSON only".into());
-    }
-    if cmd == "run" && !once {
-        return Err("run needs --once: a scheduler starts it every few minutes".into());
+        if let Ok(v) = std::env::var("PRQ_SETTLE_MINUTES") {
+            settings.settle_minutes = facts::Settings::number("PRQ_SETTLE_MINUTES", &v)?;
+        }
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "--org" => org = args.next().ok_or("--org needs a value")?,
+                "--repos" => repos = args.next().ok_or("--repos needs a value")?,
+                "--team" => team = args.next().ok_or("--team needs a value")?,
+                "--bitbucket-repos" => {
+                    bb_repos = args.next().ok_or("--bitbucket-repos needs a value")?
+                }
+                "--bitbucket-team" => {
+                    bb_team = args.next().ok_or("--bitbucket-team needs a value")?
+                }
+                "--turn" => {
+                    let v = args.next().ok_or("--turn needs a value")?;
+                    turns = v.split(',').map(|s| s.trim().to_string()).collect();
+                    if let Some(bad) = turns
+                        .iter()
+                        .find(|t| !Turn::ALL.iter().any(|k| k.name() == t.as_str()))
+                    {
+                        return Err(format!("unknown turn {bad}"));
+                    }
+                }
+                "--waiting-on" => {
+                    let v = args.next().ok_or("--waiting-on needs a value")?;
+                    if !["viewer", "reviewer", "author"].contains(&v.as_str()) {
+                        return Err(format!("unknown --waiting-on {v}"));
+                    }
+                    waiting_on = Some(v);
+                }
+                "--settle-minutes" => {
+                    let v = args.next().ok_or("--settle-minutes needs a number")?;
+                    settings.settle_minutes = facts::Settings::number("--settle-minutes", &v)?;
+                }
+                "--review-state" => {
+                    dirs.review = Some(args.next().ok_or("--review-state needs a directory")?)
+                }
+                "--author-state" => {
+                    dirs.author = Some(args.next().ok_or("--author-state needs a directory")?)
+                }
+                "--round-cap" => {
+                    let v = args.next().ok_or("--round-cap needs a number")?;
+                    settings.round_cap = facts::Settings::number("--round-cap", &v)? as u64;
+                }
+                "--large" => {
+                    let v = args.next().ok_or("--large needs a number")?;
+                    settings.large = facts::Settings::number("--large", &v)? as u64;
+                }
+                "--claim-hours" => {
+                    let v = args.next().ok_or("--claim-hours needs a number")?;
+                    settings.claim_hours = facts::Settings::number("--claim-hours", &v)?;
+                }
+                "--nudge-hours" => {
+                    let v = args.next().ok_or("--nudge-hours needs a number")?;
+                    settings.nudge_hours = facts::Settings::number("--nudge-hours", &v)? as u64;
+                }
+                "--bot-pattern" => {
+                    bot_pattern = Some(args.next().ok_or("--bot-pattern needs a regex")?)
+                }
+                "--named" => {
+                    let v = args.next().ok_or("--named needs PR references")?;
+                    named = v.split(',').map(|r| r.trim().to_string()).collect();
+                }
+                "--units" => units = true,
+                "--gated-teams" => gated = args.next().ok_or("--gated-teams needs team names")?,
+                "--yes" => yes = true,
+                "--all" => all = true,
+                "--append" => append = Some(args.next().ok_or("--append needs a path")?),
+                "--since" => since = Some(args.next().ok_or("--since needs a date")?),
+                "--watch-file" => {
+                    watch_file = Some(args.next().ok_or("--watch-file needs a path")?)
+                }
+                "--once" => once = true,
+                "--log" => log = Some(args.next().ok_or("--log needs a path")?),
+                "--diff-file" => diff_file = Some(args.next().ok_or("--diff-file needs a path")?),
+                "--limit" => {
+                    let v = args.next().ok_or("--limit needs a number")?;
+                    limit = Some(
+                        v.parse()
+                            .map_err(|_| format!("--limit {v} is not a number"))?,
+                    );
+                }
+                "-h" | "--help" => {
+                    help = true;
+                    return Ok(());
+                }
+                other
+                    if ["pr", "approve", "describe"].contains(&cmd.as_str())
+                        && pr_ref.is_none()
+                        && !other.starts_with('-') =>
+                {
+                    pr_ref = Some(other.to_string())
+                }
+                other if cmd == "shadow" && sub.is_none() && !other.starts_with('-') => {
+                    sub = Some(other.to_string())
+                }
+                other => return Err(format!("unknown argument {other}")),
+            }
+        }
+        if let Some(p) = &bot_pattern {
+            settings.bots = Some(
+                regex::RegexBuilder::new(p)
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|e| format!("--bot-pattern is not a regex: {e}"))?,
+            );
+        }
+        for r in named.iter().filter(|r| !r.is_empty()) {
+            let (o, name, n) = parse_ref(r, &org)?;
+            settings.named.insert(format!("{o}/{name}#{n}"));
+        }
+        if ![
+            "list", "next", "pr", "approve", "describe", "watch", "run", "shadow", "judge", "stats",
+        ]
+        .contains(&cmd.as_str())
+        {
+            return Err(format!("unknown command {cmd}"));
+        }
+        if units && cmd != "list" {
+            return Err("--units goes with list".into());
+        }
+        if cmd == "run" && !once {
+            return Err("run needs --once: a scheduler starts it every few minutes".into());
+        }
+        if cmd == "shadow" && !matches!(sub.as_deref(), Some("replay" | "report")) {
+            return Err("shadow needs replay or report".into());
+        }
+        Ok(())
+    })();
+    parsed.map_err(Failure::usage)?;
+    if help {
+        println!("{USAGE}");
+        return Ok(());
     }
     if cmd == "approve" {
         if let Some(why) = pr_ref.as_deref().and_then(approve_refusal) {
-            eprintln!("prq: {why}");
-            std::process::exit(2);
+            return Err(Failure::refused(why));
         }
     }
     let sub = sub.unwrap_or_default();
-    if cmd == "shadow" && !["replay", "report"].contains(&sub.as_str()) {
-        return Err("shadow needs replay or report (see prq --help)".into());
-    }
 
     if cmd == "judge" {
         let rules = load_rules(watch_file)?;
-        let path = diff_file.ok_or("judge needs --diff-file PATH")?;
+        let path = diff_file.ok_or_else(|| Failure::usage("judge needs --diff-file PATH"))?;
         println!("{}", to_json(&judge_file(&rules, &path)?)?);
         return Ok(());
     }
@@ -821,7 +810,7 @@ fn run() -> Result<(), String> {
     }
 
     if cmd == "describe" {
-        let r = pr_ref.ok_or("this command needs a PR reference")?;
+        let r = pr_ref.ok_or_else(|| Failure::usage("this command needs a PR reference"))?;
         let rules = load_rules(watch_file)?;
         let (pr, diff, body, below) = if bitbucket::is_ref(&r) {
             let target = bitbucket::parse_ref(&r)?;
@@ -878,12 +867,12 @@ fn run() -> Result<(), String> {
 
     if cmd == "pr" || cmd == "approve" {
         let verdicts = shadow::load_notes(&shadow::log_path(log.clone()));
-        let r = pr_ref.ok_or("this command needs a PR reference")?;
+        let r = pr_ref.ok_or_else(|| Failure::usage("this command needs a PR reference"))?;
         if bitbucket::is_ref(&r) {
             let target = bitbucket::parse_ref(&r)?;
             let (me, _) = bitbucket::viewer()?;
             let item = classify(bitbucket::fetch_one(&target)?, &me);
-            return show(&finish(item, &settings, &me, &verdicts), table);
+            return Ok(show(&finish(item, &settings, &me, &verdicts))?);
         }
         let (owner, repo, number) = parse_ref(&r, &org)?;
         // The three lookups do not depend on each other, so they run together.
@@ -902,9 +891,9 @@ fn run() -> Result<(), String> {
         let [pr] = pr;
         let item = finish(classify(pr, &me), &settings, &me, &verdicts);
         if cmd == "approve" {
-            return approve(&owner, &repo, &item, yes);
+            return Ok(approve(&owner, &repo, &item, yes)?);
         }
-        return show(&item, table);
+        return Ok(show(&item)?);
     }
 
     let bb_repos = bitbucket::parse_repos(&bb_repos)?;
@@ -1000,7 +989,7 @@ fn run() -> Result<(), String> {
                     prs.extend(found);
                 }
                 Err(e) if github_on => warnings.push(format!("Bitbucket was not read: {e}")),
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
         if github_on {
@@ -1083,7 +1072,7 @@ fn run() -> Result<(), String> {
 
     if cmd == "shadow" {
         let rules = load_rules(watch_file)?;
-        let date = since.ok_or("shadow replay needs --since YYYY-MM-DD")?;
+        let date = since.ok_or_else(|| Failure::usage("shadow replay needs --since YYYY-MM-DD"))?;
         // Each search returns its newest first, so the newest across them all are in.
         let limit = limit.unwrap_or(usize::MAX);
         let mut prs = peer_prs(
@@ -1230,9 +1219,7 @@ fn run() -> Result<(), String> {
         items.retain(|i| i.turn.mine());
         items.truncate(1);
     }
-    if table {
-        print_table(&items);
-    } else if cmd == "next" {
+    if cmd == "next" {
         println!("{}", to_json(&items.first())?);
     } else {
         println!(
@@ -1248,9 +1235,9 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("prq: {e}");
-        std::process::exit(1);
+    if let Err(f) = run() {
+        eprintln!("{}", f.to_json());
+        std::process::exit(f.exit());
     }
 }
 

@@ -399,20 +399,6 @@ impl Turn {
             Turn::Draft => "draft",
         }
     }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Turn::Approve => "APPROVE: reviewed at head, nothing open, CI green",
-            Turn::Rereview => "RE-REVIEW: head moved since your review",
-            Turn::Review => "REVIEW: you have not reviewed",
-            Turn::Fix => "FIX: your PRs with something to address",
-            Turn::Merge => "MERGE: your approved PRs",
-            Turn::WaitApproval => "WAITING ON AN APPROVE CLICK: your PRs",
-            Turn::WaitReview => "WAITING ON REVIEW: your PRs",
-            Turn::WaitAuthor => "WAITING ON THE AUTHOR",
-            Turn::Draft => "DRAFTS",
-        }
-    }
 }
 
 impl Turn {
