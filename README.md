@@ -74,6 +74,8 @@ Each item has a `turn`, and `waitingOn` says who acts.
 
 On `re-review`, `lastReviewedSha` and `compare` point at the diff since your last review.
 
+A head that moved only by a rebase or a merge of the base is not a re-review. When the change against the base is the same as at your last review, the turn is `approve` with `reasonCode: rebased`. `prq` reads two diffs for each re-review to check this. When a diff cannot be read, the turn stays `re-review`.
+
 When the shadow log has a line for a pull request's head, the item carries it as `shadow: {verdict, reasons}`. A caller can then take the `needs-human` pull requests first.
 
 ### Units

@@ -118,6 +118,10 @@ pub struct Pr {
     /// The last commits of the PR itself, oldest first. Read only when a reviewer's commit is not the head.
     #[serde(skip)]
     pub own_commits: Vec<OwnCommit>,
+    /// A commit whose change against the base is the head's, so only a rebase or a merge of
+    /// the base moved the head since then. Read only for PRs the viewer would re-review.
+    #[serde(skip)]
+    pub same_change_as: Option<String>,
     /// When the head commit was made. Empty when the forge does not say.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub head_committed_at: String,
@@ -162,6 +166,11 @@ impl Pr {
 
     pub fn size(&self) -> u64 {
         self.additions + self.deletions
+    }
+
+    /// True when a review of `sha` saw the change as it is at the head.
+    pub fn covers_head(&self, sha: &str) -> bool {
+        sha == self.head || self.same_change_as.as_deref() == Some(sha)
     }
 
     pub fn authored_by(&self, me: &str) -> bool {
@@ -545,7 +554,7 @@ pub fn classify(pr: Pr, me: &str) -> Item {
     } else {
         match last_review(&pr, me) {
             None => (Turn::Review, "no-review", "no review from you".into()),
-            Some(r) if r.commit != pr.head => {
+            Some(r) if !pr.covers_head(&r.commit) => {
                 last_reviewed_sha = Some(r.commit);
                 (
                     Turn::Rereview,
@@ -556,6 +565,12 @@ pub fn classify(pr: Pr, me: &str) -> Item {
             Some(_) if pr.ci != "SUCCESS" => {
                 (Turn::WaitAuthor, "ci-pending", "CI not green yet".into())
             }
+            Some(r) if r.commit != pr.head => (
+                Turn::Approve,
+                "rebased",
+                "the head moved by a rebase or a merge of the base, the change is the one you reviewed"
+                    .into(),
+            ),
             // Other people cannot see a local review, so the reason says which one it was.
             Some(r) if r.local => (
                 Turn::Approve,
@@ -569,7 +584,12 @@ pub fn classify(pr: Pr, me: &str) -> Item {
             ),
         }
     };
-    let compare = last_reviewed_sha.as_ref().map(|sha| pr.compare_from(sha));
+    // After a rebase the old commit is not in the PR, and after a merge of the base the range
+    // holds the base's work, so a link between them would show the wrong diff.
+    let compare = last_reviewed_sha
+        .as_ref()
+        .filter(|sha| !pr.covers_head(sha))
+        .map(|sha| pr.compare_from(sha));
     let blocked_by = if pr.decision == "CHANGES_REQUESTED" {
         pr.changes_requested
             .iter()
@@ -938,6 +958,60 @@ mod tests {
             ..pr("peer")
         };
         assert_eq!(turn(p), Turn::WaitAuthor);
+    }
+
+    fn rebased(same_change_as: &str) -> Pr {
+        Pr {
+            reviews: rev(ME, "old"),
+            url: "https://github.com/o/r/pull/7".into(),
+            same_change_as: Some(same_change_as.into()),
+            ..pr("peer")
+        }
+    }
+
+    #[test]
+    fn a_head_moved_only_by_a_rebase_is_approvable_with_no_diff_to_read() {
+        let it = classify(rebased("old"), ME);
+        assert_eq!((it.turn, it.reason_code), (Turn::Approve, "rebased"));
+        assert_eq!(it.compare, None);
+        assert_eq!(it.last_reviewed_sha, None);
+    }
+
+    #[test]
+    fn a_rebase_counts_only_for_the_commit_the_viewer_reviewed() {
+        let it = classify(rebased("other"), ME);
+        assert_eq!((it.turn, it.reason_code), (Turn::Rereview, "head-moved"));
+        assert!(it.compare.is_some());
+    }
+
+    #[test]
+    fn a_rebased_head_still_waits_for_ci() {
+        let p = Pr {
+            ci: "PENDING".into(),
+            ..rebased("old")
+        };
+        assert_eq!(classify(p, ME).reason_code, "ci-pending");
+    }
+
+    #[test]
+    fn answered_threads_on_a_rebased_head_have_no_diff_to_read() {
+        let p = Pr {
+            open_threads: 1,
+            thread_replies: replies(&["peer"]),
+            ..rebased("old")
+        };
+        let it = classify(p, ME);
+        assert_eq!(it.reason_code, "threads-answered");
+        assert_eq!(it.compare, None);
+    }
+
+    #[test]
+    fn a_review_covers_the_head_at_the_head_or_at_a_commit_with_the_same_change() {
+        let p = rebased("old");
+        assert!(p.covers_head(HEAD));
+        assert!(p.covers_head("old"));
+        assert!(!p.covers_head("other"));
+        assert!(!pr("peer").covers_head("old"));
     }
 
     fn replies(authors: &[&str]) -> Vec<Reply> {

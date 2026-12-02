@@ -413,7 +413,7 @@ pub fn apply(items: &mut [Item], settings: &Settings, me: &str, now: i64) {
         let queue = queue_of(&QueueFacts {
             wip: is_wip(&pr.title, &pr.labels),
             claimed: claimed(pr, now, settings.claim_hours),
-            reviewed: last_review(pr, me).map(|r| r.commit == pr.head),
+            reviewed: last_review(pr, me).map(|r| pr.covers_head(&r.commit)),
             settled: item.settled,
             rounds: pr.notes.rounds,
             cap: settings.round_cap,
