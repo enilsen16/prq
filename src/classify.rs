@@ -72,6 +72,80 @@ impl Reply {
     }
 }
 
+/// Where an unresolved review thread sits at the head.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Spot {
+    pub path: String,
+    /// The head lines the thread is on, as `[first, last]`. None when GitHub cannot place it
+    /// on a head line: its code changed after the comment, or the comment is on a removed line.
+    pub lines: Option<[u32; 2]>,
+    /// GitHub says the code under the thread changed after its first comment.
+    pub outdated: bool,
+    pub resolved: bool,
+    /// When the first comment was written, and the commit it was written on.
+    pub started_at: String,
+    pub started_on: String,
+}
+
+/// How the threads a review round dealt with fared since the viewer's review.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadsSince {
+    /// Threads with a line that is new since the review on them or near them.
+    pub changed: usize,
+    /// Threads GitHub took off the head because their code changed after the comment.
+    pub outdated: usize,
+    /// Threads on a removed line, so their change is not known.
+    pub unplaced: usize,
+    /// Open threads with nothing new near them, as `path:line`.
+    pub unchanged: Vec<String>,
+    /// Resolved threads with nothing new near them, as `path:line`: resolved without a change there.
+    pub resolved_unchanged: Vec<String>,
+}
+
+/// A fix often lands a few lines from the line a comment is on, such as a guard above it.
+const NEAR: u32 = 5;
+
+/// GitHub does not say when a thread was resolved. A resolved thread started on the reviewed
+/// commit or after the review belongs to this round, and an older one most likely to an earlier round.
+fn this_round(s: &Spot, seen: &Seen) -> bool {
+    !s.resolved || s.started_on == seen.commit || time::epoch(&s.started_at) > time::epoch(&seen.at)
+}
+
+/// Sorts this round's threads by whether a line new since the review is on them or near them.
+/// None when no thread belongs to this round.
+pub fn threads_since(
+    spots: &[Spot],
+    since: &[crate::diff::Since],
+    seen: &Seen,
+) -> Option<ThreadsSince> {
+    let round: Vec<&Spot> = spots.iter().filter(|s| this_round(s, seen)).collect();
+    if round.is_empty() {
+        return None;
+    }
+    let mut out = ThreadsSince::default();
+    for s in round {
+        let near = s.lines.is_some_and(|[first, last]| {
+            let (lo, hi) = (first.saturating_sub(NEAR), last + NEAR);
+            since
+                .iter()
+                .filter(|f| f.path == s.path)
+                .flat_map(|f| &f.new_lines)
+                .any(|[a, b]| *a <= hi && *b >= lo)
+        });
+        match s.lines {
+            _ if near => out.changed += 1,
+            _ if s.outdated => out.outdated += 1,
+            None => out.unplaced += 1,
+            Some([_, last]) if s.resolved => {
+                out.resolved_unchanged.push(format!("{}:{last}", s.path))
+            }
+            Some([_, last]) => out.unchanged.push(format!("{}:{last}", s.path)),
+        }
+    }
+    Some(out)
+}
+
 /// One commit of the PR's own, which leaves out what the base already has.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OwnCommit {
@@ -115,6 +189,9 @@ pub struct Pr {
     /// The last comment of each unresolved thread. Read only for GitHub PRs with open threads.
     #[serde(skip)]
     pub thread_replies: Vec<Reply>,
+    /// Every review thread and where it sits at the head. Read for open threads and for re-reviews.
+    #[serde(skip)]
+    pub thread_spots: Vec<Spot>,
     /// The last commits of the PR itself, oldest first. Read only when a reviewer's commit is not the head.
     #[serde(skip)]
     pub own_commits: Vec<OwnCommit>,
@@ -365,6 +442,9 @@ pub struct Item {
     /// Read on GitHub re-reviews, and left out when a diff cannot be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since_review: Option<Vec<crate::diff::Since>>,
+    /// How this round's threads fared since the review. Set with `since_review` when the PR has threads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads_since_review: Option<ThreadsSince>,
     /// The head's checks have finished, so nobody is still pushing or waiting on them.
     /// Set by `facts::apply`, because it needs the clock and the settings.
     pub settled: bool,
@@ -612,6 +692,7 @@ pub fn classify(pr: Pr, me: &str) -> Item {
         last_reviewed_sha,
         compare,
         since_review: None,
+        threads_since_review: None,
         settled: false,
         stack_below: None,
         stack_bottom: None,
@@ -1008,6 +1089,110 @@ mod tests {
         let it = classify(p, ME);
         assert_eq!(it.reason_code, "threads-answered");
         assert_eq!(it.compare, None);
+    }
+
+    fn spot(path: &str, lines: Option<[u32; 2]>) -> Spot {
+        Spot {
+            path: path.into(),
+            lines,
+            started_on: "old".into(),
+            ..Spot::default()
+        }
+    }
+
+    fn since(path: &str, new_lines: &[[u32; 2]]) -> crate::diff::Since {
+        crate::diff::Since {
+            path: path.into(),
+            lines: 1,
+            new_lines: new_lines.to_vec(),
+        }
+    }
+
+    fn seen() -> Seen {
+        Seen {
+            commit: "old".into(),
+            at: "2026-11-20T10:00:00Z".into(),
+            local: false,
+        }
+    }
+
+    #[test]
+    fn a_thread_with_a_new_line_on_or_near_it_changed_and_one_without_did_not() {
+        let spots = [
+            spot("a.go", Some([20, 22])),
+            spot("a.go", Some([40, 40])),
+            spot("b.go", Some([10, 10])),
+        ];
+        let t = threads_since(&spots, &[since("a.go", &[[26, 30]])], &seen()).unwrap();
+        assert_eq!(t.changed, 1);
+        assert_eq!(t.unchanged, vec!["a.go:40", "b.go:10"]);
+    }
+
+    #[test]
+    fn a_new_line_counts_only_in_the_threads_own_file() {
+        let t = threads_since(
+            &[spot("b.go", Some([10, 10]))],
+            &[since("a.go", &[[10, 10]])],
+            &seen(),
+        )
+        .unwrap();
+        assert_eq!((t.changed, t.unchanged.len()), (0, 1));
+    }
+
+    #[test]
+    fn an_outdated_thread_and_one_on_a_removed_line_are_counted_apart() {
+        let outdated = Spot {
+            outdated: true,
+            ..spot("a.go", None)
+        };
+        let t = threads_since(&[outdated, spot("a.go", None)], &[], &seen()).unwrap();
+        assert_eq!((t.changed, t.outdated, t.unplaced), (0, 1, 1));
+    }
+
+    #[test]
+    fn a_resolved_thread_with_nothing_new_near_it_is_named() {
+        let resolved = |line| Spot {
+            resolved: true,
+            ..spot("a.go", Some([line, line]))
+        };
+        let t = threads_since(
+            &[resolved(10), resolved(80)],
+            &[since("a.go", &[[12, 12]])],
+            &seen(),
+        )
+        .unwrap();
+        assert_eq!(t.changed, 1);
+        assert_eq!(t.resolved_unchanged, vec!["a.go:80"]);
+        assert!(t.unchanged.is_empty());
+    }
+
+    #[test]
+    fn a_resolved_thread_from_an_earlier_round_is_left_out() {
+        let at = |on: &str, when: &str| Spot {
+            resolved: true,
+            started_on: on.into(),
+            started_at: when.into(),
+            ..spot("a.go", Some([5, 5]))
+        };
+        let spots = [
+            at("older", "2026-11-01T10:00:00Z"),
+            at("older", "2026-11-21T10:00:00Z"),
+            at("old", "2026-11-19T10:00:00Z"),
+        ];
+        let t = threads_since(&spots, &[], &seen()).unwrap();
+        assert_eq!(t.resolved_unchanged.len(), 2);
+        assert_eq!(threads_since(&spots[..1], &[], &seen()), None);
+        let open = Spot {
+            resolved: false,
+            ..spots[0].clone()
+        };
+        assert_eq!(
+            threads_since(&[open], &[], &seen())
+                .unwrap()
+                .unchanged
+                .len(),
+            1
+        );
     }
 
     #[test]

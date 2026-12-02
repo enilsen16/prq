@@ -196,6 +196,12 @@ output
   item.sinceReview  on a GitHub re-review, the files whose change against the base differs from the
                    one you reviewed: [{path, lines, newLines: [[first, last]]}]. lines counts both
                    sides, newLines are head lines you have not seen. A rebase alone adds nothing here
+  item.threadsSinceReview  with sinceReview, when the PR has review threads: {changed, outdated,
+                   unplaced, unchanged, resolvedUnchanged}. It counts open threads, and resolved ones
+                   started on the reviewed commit or after the review. changed: a new line within 5
+                   lines. outdated: GitHub says its code changed. unplaced: on a removed line.
+                   unchanged and resolvedUnchanged name the threads with nothing new near them as
+                   \"path:line\". A resolved one there was resolved without a change near it
   item.shadow      {verdict, reasons} from the shadow log, when it has a line for this head
                    plus risk on a not-ready head whose diff was read ([] means only the blockers)
   item.stackBelow  the number of your open PR this one is stacked on (its base is that PR's branch)
@@ -663,6 +669,12 @@ fn check_since_review(items: Vec<Item>, me: &str) -> Vec<Item> {
                 me,
             ),
             Some(SinceReview::Changed(files)) => {
+                if let Some(seen) = classify::last_review(&item.pr, me) {
+                    if !item.pr.thread_spots.is_empty() {
+                        item.threads_since_review =
+                            classify::threads_since(&item.pr.thread_spots, &files, &seen);
+                    }
+                }
                 item.since_review = Some(files);
                 item
             }

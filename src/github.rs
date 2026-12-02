@@ -1,6 +1,6 @@
 //! Reads from GitHub through the `gh` command.
 
-use crate::classify::{Comment, Forge, OwnCommit, Pr, Reply, Review};
+use crate::classify::{Comment, Forge, OwnCommit, Pr, Reply, Review, Spot};
 use crate::diff;
 use crate::parallel::parallel_map;
 use crate::report;
@@ -675,9 +675,11 @@ pub fn fetch_stats(found: &[Found]) -> Result<Vec<Value>, String> {
     fetch_values(&unique_ids(found), STATS_FIELDS)
 }
 
-/// Only what the count of threads that wait on the viewer needs: who wrote the last comment of each thread.
+/// Who wrote the last comment of each thread, and where the thread sits at the head.
 const THREAD_FIELDS: &str =
-    "id reviewThreads(first:100){nodes{isResolved comments(last:5){nodes{author{login __typename}}}}}";
+    "id reviewThreads(first:100){nodes{isResolved path line startLine diffSide isOutdated \
+first:comments(first:1){nodes{createdAt originalCommit{oid}}} \
+comments(last:5){nodes{author{login __typename}}}}}";
 
 /// The PR's own commits, which leave out what the base has, newest last. A merge has two parents.
 const OWN_COMMIT_FIELDS: &str = "id commits(last:50){nodes{commit{oid parents{totalCount}}}}";
@@ -715,6 +717,32 @@ fn replies_of(node: &Value) -> Vec<Reply> {
         .collect()
 }
 
+/// Every review thread of one PR node, and where it sits at the head.
+fn spots_of(node: &Value) -> Vec<Spot> {
+    node["reviewThreads"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| {
+            let line = |k: &str| t[k].as_u64().and_then(|n| u32::try_from(n).ok());
+            // A comment on a removed line has a line number of the base, not of the head.
+            let lines = line("line")
+                .filter(|_| t["diffSide"] != "LEFT")
+                .map(|last| [line("startLine").unwrap_or(last).min(last), last]);
+            let first = &t["first"]["nodes"][0];
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            Spot {
+                path: text(&t["path"]),
+                lines,
+                outdated: t["isOutdated"] == true,
+                resolved: t["isResolved"] == true,
+                started_at: text(&first["createdAt"]),
+                started_on: text(&first["originalCommit"]["oid"]),
+            }
+        })
+        .collect()
+}
+
 /// The commits of one PR node, oldest first.
 fn own_commits_of(node: &Value) -> Vec<OwnCommit> {
     node["commits"]["nodes"]
@@ -738,6 +766,13 @@ pub fn needs_own_commits(pr: &Pr, me: &str) -> bool {
         || crate::classify::human_reviews(pr, me).any(|r| r.commit != pr.head)
 }
 
+/// Another person's PR the viewer reviewed at an older commit, whose threads say how the review was answered.
+fn may_rereview(p: &Pr, me: &str) -> bool {
+    !p.draft
+        && !p.authored_by(me)
+        && crate::classify::last_review(p, me).is_some_and(|r| r.commit != p.head)
+}
+
 /// Reads the fields that are too costly to ask for on every PR: the last commenter of each
 /// unresolved thread, and for the viewer's own PRs the PR's own commits where a reviewer
 /// is not at the head. Only the PRs that need them are asked, in one query each.
@@ -751,7 +786,8 @@ pub fn fetch_extras(prs: &mut [Pr], me: &str) -> Result<(), String> {
     };
     let with_threads: Vec<String> = prs
         .iter()
-        .filter(|p| p.forge == Forge::Github && !p.node_id.is_empty() && p.open_threads > 0)
+        .filter(|p| p.forge == Forge::Github && !p.node_id.is_empty())
+        .filter(|p| p.open_threads > 0 || may_rereview(p, me))
         .map(|p| p.node_id.clone())
         .collect();
     let with_commits = ids(&|p| !p.draft && needs_own_commits(p, me));
@@ -767,6 +803,7 @@ pub fn fetch_extras(prs: &mut [Pr], me: &str) -> Result<(), String> {
     for p in prs.iter_mut() {
         if let Some(n) = threads.iter().find(|n| n["id"] == p.node_id.as_str()) {
             p.thread_replies = replies_of(n);
+            p.thread_spots = spots_of(n);
         }
         if let Some(n) = commits.iter().find(|n| n["id"] == p.node_id.as_str()) {
             p.own_commits = own_commits_of(n);
@@ -1139,6 +1176,56 @@ mod fetch_tests {
     }
 
     #[test]
+    fn a_thread_node_gives_where_each_thread_sits_and_when_it_started() {
+        let node = serde_json::json!({"reviewThreads": {"nodes": [
+            {"isResolved": false, "path": "a.go", "line": 12, "startLine": 10, "diffSide": "RIGHT",
+             "first": {"nodes": [{"createdAt": "2026-11-20T10:00:00Z", "originalCommit": {"oid": "abc"}}]}},
+            {"isResolved": true, "path": "a.go", "line": 7, "startLine": null, "diffSide": "RIGHT"},
+            {"isResolved": false, "path": "c.go", "line": null, "isOutdated": true, "diffSide": "RIGHT"},
+            {"isResolved": false, "path": "d.go", "line": 4, "diffSide": "LEFT"},
+        ]}});
+        let s = spots_of(&node);
+        let at: Vec<(&str, Option<[u32; 2]>, bool, bool)> = s
+            .iter()
+            .map(|s| (s.path.as_str(), s.lines, s.resolved, s.outdated))
+            .collect();
+        assert_eq!(
+            at,
+            vec![
+                ("a.go", Some([10, 12]), false, false),
+                ("a.go", Some([7, 7]), true, false),
+                ("c.go", None, false, true),
+                ("d.go", None, false, false),
+            ]
+        );
+        assert_eq!(
+            (s[0].started_at.as_str(), s[0].started_on.as_str()),
+            ("2026-11-20T10:00:00Z", "abc")
+        );
+    }
+
+    #[test]
+    fn threads_are_read_for_open_threads_and_for_a_review_the_head_has_moved_past() {
+        let mut p = Pr {
+            author: "peer".into(),
+            head: "new".into(),
+            reviews: vec![Review {
+                author: "me".into(),
+                state: "COMMENTED".into(),
+                commit: "old".into(),
+                ..Review::default()
+            }],
+            ..Pr::default()
+        };
+        assert!(may_rereview(&p, "me"));
+        p.head = "old".into();
+        assert!(!may_rereview(&p, "me"));
+        p.head = "new".into();
+        p.author = "me".into();
+        assert!(!may_rereview(&p, "me"));
+    }
+
+    #[test]
     fn a_commit_node_marks_a_commit_with_two_parents_as_a_merge() {
         let node: Value = serde_json::from_str(
             r#"{"id":"X","commits":{"nodes":[
@@ -1174,6 +1261,8 @@ mod fetch_tests {
         let q = nodes_query_for(&["A1"], THREAD_FIELDS).unwrap();
         assert!(q.contains("comments(last:5)") && q.contains("author{login __typename}"));
         assert!(!q.contains("body"), "the text of a comment is not needed");
+        assert!(q.contains("path line startLine diffSide isOutdated"));
+        assert!(q.contains("first:comments(first:1){nodes{createdAt originalCommit{oid}}}"));
         let q = nodes_query_for(&["A1"], OWN_COMMIT_FIELDS).unwrap();
         assert!(q.contains("parents{totalCount}") && q.contains("commits(last:50)"));
     }
