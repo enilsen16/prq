@@ -533,6 +533,19 @@ pub fn not_ready(p: &Pr) -> Vec<&'static str> {
     blockers(p).into_iter().map(|b| b.code).collect()
 }
 
+/// The commit a GitHub re-review of the PR would start from, when the PR's base is known.
+pub fn rereview_commit(p: &Pr, me: &str) -> Option<String> {
+    if p.forge != Forge::Github || p.base.is_empty() {
+        return None;
+    }
+    let it = classify(p.clone(), me);
+    if it.turn == Turn::Rereview {
+        it.last_reviewed_sha
+    } else {
+        None
+    }
+}
+
 /// Decides whose turn a PR is from GitHub state alone, as seen by `me`.
 pub fn classify(pr: Pr, me: &str) -> Item {
     let mut last_reviewed_sha = None;
@@ -1003,6 +1016,31 @@ mod tests {
         let it = classify(p, ME);
         assert_eq!(it.reason_code, "threads-answered");
         assert_eq!(it.compare, None);
+    }
+
+    #[test]
+    fn only_a_github_re_review_with_a_known_base_has_its_diffs_read() {
+        let moved = |forge| Pr {
+            forge,
+            base: "main".into(),
+            reviews: rev(ME, "old"),
+            ..pr("peer")
+        };
+        assert_eq!(
+            rereview_commit(&moved(Forge::Github), ME).as_deref(),
+            Some("old")
+        );
+        let at_head = Pr {
+            reviews: rev(ME, HEAD),
+            ..moved(Forge::Github)
+        };
+        assert_eq!(rereview_commit(&at_head, ME), None);
+        let no_base = Pr {
+            base: String::new(),
+            ..moved(Forge::Github)
+        };
+        assert_eq!(rereview_commit(&no_base, ME), None);
+        assert_eq!(rereview_commit(&moved(Forge::Bitbucket), ME), None);
     }
 
     #[test]

@@ -617,42 +617,6 @@ fn finish(
     item
 }
 
-/// The commit a GitHub re-review would start from, when the head may still hold the same change.
-fn reviewed_to_check(i: &Item) -> Option<&str> {
-    if i.turn != Turn::Rereview || i.pr.forge != Forge::Github || i.pr.base.is_empty() {
-        return None;
-    }
-    i.last_reviewed_sha.as_deref()
-}
-
-/// Classifies a re-review again when only a rebase or a merge of the base moved its head.
-/// A diff that cannot be read keeps the re-review.
-fn recheck_rebased(items: Vec<Item>, me: &str) -> Vec<Item> {
-    let checks = parallel::parallel_map(&items, 4, |i| {
-        let sha = reviewed_to_check(i)?;
-        let (owner, name, number) = parse_ref(&i.pr.url, "").ok()?;
-        let then = github::fetch_diff_at(&owner, &name, &i.pr.base, sha)
-            .files()
-            .ok()?;
-        let now = fetch_diff(&owner, &name, number).files().ok()?;
-        report::same_change(&then, &now).then(|| sha.to_string())
-    });
-    items
-        .into_iter()
-        .zip(checks)
-        .map(|(item, same)| match same.ok().flatten() {
-            Some(sha) => classify(
-                Pr {
-                    same_change_as: Some(sha),
-                    ..item.pr
-                },
-                me,
-            ),
-            None => item,
-        })
-        .collect()
-}
-
 fn show(item: &Item, table: bool) -> Result<(), String> {
     if table {
         print_table(std::slice::from_ref(item));
@@ -925,11 +889,9 @@ fn run() -> Result<(), String> {
         let fetched = fetched.map_err(|_| "the pull request lookup stopped")??;
         let mut pr = [noted(fetched, &dirs, &settings, &mut Vec::new())];
         fetch_extras(&mut pr, &me)?;
+        github::fetch_same_change(&mut pr, &me);
         let [pr] = pr;
-        let [item]: [Item; 1] = recheck_rebased(vec![classify(pr, &me)], &me)
-            .try_into()
-            .map_err(|_| "the rebase check lost the pull request")?;
-        let item = finish(item, &settings, &me, &verdicts);
+        let item = finish(classify(pr, &me), &settings, &me, &verdicts);
         if cmd == "approve" {
             return approve(&owner, &repo, &item, yes);
         }
@@ -1185,7 +1147,11 @@ fn run() -> Result<(), String> {
             .map(|p| noted(p, &dirs, &settings, &mut found))
             .collect();
         fetch_extras(&mut prs, &me)?;
-        let items = recheck_rebased(prs.into_iter().map(|p| classify(p, &me)).collect(), &me);
+        // The units hold only the viewer's own PRs, which are never theirs to re-review.
+        if !units {
+            github::fetch_same_change(&mut prs, &me);
+        }
+        let items = prs.into_iter().map(|p| classify(p, &me)).collect();
         Ok((items, found))
     };
     let bitbucket_items = || -> Result<(Vec<Item>, String), String> {
@@ -1281,42 +1247,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_named, approve_refusal, missing_named, reviewed_to_check};
-    use crate::classify::{classify, Forge, Pr, Review};
+    use super::{add_named, approve_refusal, missing_named};
+    use crate::classify::{Forge, Pr};
     use std::collections::HashSet;
-
-    #[test]
-    fn only_a_github_re_review_with_a_known_base_has_its_diffs_read_again() {
-        let moved = |forge| Pr {
-            author: "peer".into(),
-            head: "new".into(),
-            base: "main".into(),
-            ci: "SUCCESS".into(),
-            reviews: vec![Review {
-                author: "me".into(),
-                state: "COMMENTED".into(),
-                commit: "old".into(),
-                ..Review::default()
-            }],
-            ..pr("https://github.com/o/r/pull/7", forge)
-        };
-        let item = classify(moved(Forge::Github), "me");
-        assert_eq!(reviewed_to_check(&item), Some("old"));
-        let at_head = Pr {
-            head: "old".into(),
-            ..moved(Forge::Github)
-        };
-        assert_eq!(reviewed_to_check(&classify(at_head, "me")), None);
-        let no_base = Pr {
-            base: String::new(),
-            ..moved(Forge::Github)
-        };
-        assert_eq!(reviewed_to_check(&classify(no_base, "me")), None);
-        assert_eq!(
-            reviewed_to_check(&classify(moved(Forge::Bitbucket), "me")),
-            None
-        );
-    }
 
     fn pr(url: &str, forge: Forge) -> Pr {
         Pr {
