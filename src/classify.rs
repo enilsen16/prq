@@ -361,6 +361,10 @@ pub struct Item {
     /// Link to the diff between that commit and the head.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compare: Option<String>,
+    /// The files whose change against the base differs from the one the viewer reviewed.
+    /// Read on GitHub re-reviews, and left out when a diff cannot be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_review: Option<Vec<crate::diff::Since>>,
     /// The head's checks have finished, so nobody is still pushing or waiting on them.
     /// Set by `facts::apply`, because it needs the clock and the settings.
     pub settled: bool,
@@ -607,6 +611,7 @@ pub fn classify(pr: Pr, me: &str) -> Item {
         reason,
         last_reviewed_sha,
         compare,
+        since_review: None,
         settled: false,
         stack_below: None,
         stack_bottom: None,

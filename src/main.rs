@@ -193,6 +193,9 @@ output
     item.mergeState  GitHub's verdict (CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE). Only `prq pr` returns it:
                    it is slow to compute, so `list` and `next` leave it out
   item.lastReviewedSha, item.compare   set on re-review: review only that diff
+  item.sinceReview  on a GitHub re-review, the files whose change against the base differs from the
+                   one you reviewed: [{path, lines, newLines: [[first, last]]}]. lines counts both
+                   sides, newLines are head lines you have not seen. A rebase alone adds nothing here
   item.shadow      {verdict, reasons} from the shadow log, when it has a line for this head
                    plus risk on a not-ready head whose diff was read ([] means only the blockers)
   item.stackBelow  the number of your open PR this one is stacked on (its base is that PR's branch)
@@ -625,9 +628,15 @@ fn reviewed_to_check(i: &Item) -> Option<&str> {
     i.last_reviewed_sha.as_deref()
 }
 
-/// Classifies a re-review again when only a rebase or a merge of the base moved its head.
-/// A diff that cannot be read keeps the re-review.
-fn recheck_rebased(items: Vec<Item>, me: &str) -> Vec<Item> {
+/// What two diffs of a re-review said: the change is the reviewed one, or these files differ.
+enum SinceReview {
+    Same(String),
+    Changed(Vec<diff::Since>),
+}
+
+/// Reads what changed since the review for each GitHub re-review. A head that only a rebase or
+/// a merge of the base moved is classified again. A diff that cannot be read keeps the re-review as it is.
+fn check_since_review(items: Vec<Item>, me: &str) -> Vec<Item> {
     let checks = parallel::parallel_map(&items, 4, |i| {
         let sha = reviewed_to_check(i)?;
         let (owner, name, number) = parse_ref(&i.pr.url, "").ok()?;
@@ -635,19 +644,28 @@ fn recheck_rebased(items: Vec<Item>, me: &str) -> Vec<Item> {
             .files()
             .ok()?;
         let now = fetch_diff(&owner, &name, number).files().ok()?;
-        report::same_change(&then, &now).then(|| sha.to_string())
+        let since = diff::since_review(&then, &now);
+        Some(if since.is_empty() {
+            SinceReview::Same(sha.to_string())
+        } else {
+            SinceReview::Changed(since)
+        })
     });
     items
         .into_iter()
         .zip(checks)
-        .map(|(item, same)| match same.ok().flatten() {
-            Some(sha) => classify(
+        .map(|(mut item, check)| match check.ok().flatten() {
+            Some(SinceReview::Same(sha)) => classify(
                 Pr {
                     same_change_as: Some(sha),
                     ..item.pr
                 },
                 me,
             ),
+            Some(SinceReview::Changed(files)) => {
+                item.since_review = Some(files);
+                item
+            }
             None => item,
         })
         .collect()
@@ -926,9 +944,9 @@ fn run() -> Result<(), String> {
         let mut pr = [noted(fetched, &dirs, &settings, &mut Vec::new())];
         fetch_extras(&mut pr, &me)?;
         let [pr] = pr;
-        let [item]: [Item; 1] = recheck_rebased(vec![classify(pr, &me)], &me)
+        let [item]: [Item; 1] = check_since_review(vec![classify(pr, &me)], &me)
             .try_into()
-            .map_err(|_| "the rebase check lost the pull request")?;
+            .map_err(|_| "the since-review check lost the pull request")?;
         let item = finish(item, &settings, &me, &verdicts);
         if cmd == "approve" {
             return approve(&owner, &repo, &item, yes);
@@ -1185,7 +1203,7 @@ fn run() -> Result<(), String> {
             .map(|p| noted(p, &dirs, &settings, &mut found))
             .collect();
         fetch_extras(&mut prs, &me)?;
-        let items = recheck_rebased(prs.into_iter().map(|p| classify(p, &me)).collect(), &me);
+        let items = check_since_review(prs.into_iter().map(|p| classify(p, &me)).collect(), &me);
         Ok((items, found))
     };
     let bitbucket_items = || -> Result<(Vec<Item>, String), String> {

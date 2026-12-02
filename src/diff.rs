@@ -7,9 +7,117 @@ pub struct FileDiff {
     /// One of added, removed, renamed or modified.
     pub status: &'static str,
     pub added: Vec<String>,
+    /// The new-file line of each entry in `added`, in the same order.
+    pub added_at: Vec<u32>,
     pub removed: Vec<String>,
     /// The top-level lines that enclose a changed line, such as a function header, each once.
     pub scopes: Vec<String>,
+}
+
+/// What one file changed between the diff a review saw and the diff at the head.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Since {
+    pub path: String,
+    /// Changed lines on both sides: lines new since the review, and lines the review saw that are gone.
+    pub lines: usize,
+    /// Runs of new-file lines at the head that the review did not see, as `[first, last]`.
+    pub new_lines: Vec<[u32; 2]>,
+}
+
+/// Sorted line numbers as runs of consecutive lines.
+fn runs(lines: impl IntoIterator<Item = u32>) -> Vec<[u32; 2]> {
+    let mut out: Vec<[u32; 2]> = Vec::new();
+    for n in lines {
+        match out.last_mut() {
+            Some(run) if run[1] + 1 == n => run[1] = n,
+            _ => out.push([n, n]),
+        }
+    }
+    out
+}
+
+/// The files whose change differs between the review's diff and the head's diff, both
+/// against the base. Lines are matched in order by their text, so a rebase that only
+/// moves them leaves nothing.
+pub fn since_review(then: &[FileDiff], now: &[FileDiff]) -> Vec<Since> {
+    let mut out = Vec::new();
+    for f in now {
+        let empty = FileDiff::default();
+        let old = then.iter().find(|g| g.path == f.path).unwrap_or(&empty);
+        let (gone, new) = unmatched(&old.added, &f.added);
+        let (kept, dropped) = unmatched(&old.removed, &f.removed);
+        let lines = gone.len() + new.len() + kept.len() + dropped.len();
+        if lines > 0 {
+            out.push(Since {
+                path: f.path.clone(),
+                lines,
+                new_lines: runs(new.iter().filter_map(|&j| f.added_at.get(j).copied())),
+            });
+        }
+    }
+    for g in then
+        .iter()
+        .filter(|g| !now.iter().any(|f| f.path == g.path))
+        .filter(|g| !g.added.is_empty() || !g.removed.is_empty())
+    {
+        out.push(Since {
+            path: g.path.clone(),
+            lines: g.added.len() + g.removed.len(),
+            new_lines: Vec::new(),
+        });
+    }
+    out
+}
+
+/// Past this many cells the middle of two line lists is not matched line by line:
+/// every line there counts as changed, which overstates the change but stays bounded.
+const MAX_CELLS: usize = 4_000_000;
+
+/// The indexes in `a` and in `b` that a longest in-order match of equal lines leaves out.
+fn unmatched(a: &[String], b: &[String]) -> (Vec<usize>, Vec<usize>) {
+    let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[pre..], &b[pre..]);
+    let suf = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a, b) = (&a[..a.len() - suf], &b[..b.len() - suf]);
+    let (n, m) = (a.len(), b.len());
+    if n.saturating_mul(m) > MAX_CELLS {
+        return ((pre..pre + n).collect(), (pre..pre + m).collect());
+    }
+    // t[i][j] is the length of the longest match of a[i..] and b[j..].
+    let w = m + 1;
+    let mut t = vec![0u32; (n + 1) * w];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            t[i * w + j] = if a[i] == b[j] {
+                t[(i + 1) * w + j + 1] + 1
+            } else {
+                t[(i + 1) * w + j].max(t[i * w + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
+    while i < n && j < m {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if t[(i + 1) * w + j] >= t[i * w + j + 1] {
+            out_a.push(pre + i);
+            i += 1;
+        } else {
+            out_b.push(pre + j);
+            j += 1;
+        }
+    }
+    out_a.extend((i..n).map(|i| pre + i));
+    out_b.extend((j..m).map(|j| pre + j));
+    (out_a, out_b)
 }
 
 pub fn parse(diff: &str) -> Vec<FileDiff> {
@@ -17,6 +125,7 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
     // A line such as "--- a/x" is a header before the first hunk and a removed line after it.
     let mut in_hunk = false;
     let mut scope: Option<String> = None;
+    let mut new_line: u32 = 0;
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let path = rest.rsplit_once(" b/").map_or(rest, |(_, p)| p).to_string();
@@ -33,6 +142,7 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
         };
         if let Some(header) = line.strip_prefix("@@") {
             in_hunk = true;
+            new_line = hunk_start(header).unwrap_or(0);
             // Git puts the enclosing top-level line after the second "@@".
             scope = header
                 .split_once("@@")
@@ -53,6 +163,8 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
             }
             note_scope(file, &scope, text);
             file.added.push(text.to_string());
+            file.added_at.push(new_line);
+            new_line += 1;
         } else if let Some(text) = line.strip_prefix('-') {
             if opens_scope(text) {
                 scope = Some(text.to_string());
@@ -60,6 +172,7 @@ pub fn parse(diff: &str) -> Vec<FileDiff> {
             note_scope(file, &scope, text);
             file.removed.push(text.to_string());
         } else if let Some(text) = line.strip_prefix(' ') {
+            new_line += 1;
             if opens_scope(text) {
                 scope = Some(text.to_string());
             }
@@ -83,6 +196,12 @@ pub fn without(diff: &str, drop: impl Fn(&str) -> bool) -> String {
         }
     }
     out
+}
+
+/// The first new-file line of a hunk, from the text after "@@" such as " -10,3 +12,4 @@".
+fn hunk_start(header: &str) -> Option<u32> {
+    let plus = header.split_whitespace().find(|w| w.starts_with('+'))?;
+    plus[1..].split(',').next()?.parse().ok()
 }
 
 /// Git's own rule for a hunk header, a line that starts with a letter, "_" or "$",
@@ -191,5 +310,78 @@ rename to new/name.go
         assert_eq!(files[2].status, "renamed");
         assert_eq!(files[2].path, "new/name.go");
         assert_eq!(files[2].old_path.as_deref(), Some("old/name.go"));
+    }
+
+    #[test]
+    fn added_lines_carry_their_line_in_the_new_file() {
+        let files = parse(SAMPLE);
+        assert_eq!(files[0].added_at, vec![11, 12]);
+        assert_eq!(files[1].added_at, vec![1]);
+    }
+
+    /// One file's diff with its hunks starting at the given new-file lines.
+    fn one(path: &str, hunks: &[(u32, &str)]) -> Vec<FileDiff> {
+        let mut text = format!("diff --git a/{path} b/{path}\n");
+        for (at, body) in hunks {
+            text.push_str(&format!("@@ -{at},9 +{at},9 @@\n{body}"));
+        }
+        parse(&text)
+    }
+
+    #[test]
+    fn a_rebase_that_only_moves_the_change_leaves_nothing_since_the_review() {
+        let then = one("a.go", &[(10, " x\n+check()\n-old()\n")]);
+        let now = one("a.go", &[(40, " x\n+check()\n-old()\n")]);
+        assert_eq!(since_review(&then, &now), Vec::new());
+    }
+
+    #[test]
+    fn a_new_line_is_named_by_its_line_at_the_head() {
+        let then = one("a.go", &[(10, " x\n+check()\n")]);
+        let now = one("a.go", &[(10, " x\n+check()\n+log()\n")]);
+        let since = since_review(&then, &now);
+        assert_eq!(
+            since,
+            vec![Since {
+                path: "a.go".into(),
+                lines: 1,
+                new_lines: vec![[12, 12]],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_line_the_review_saw_that_is_gone_counts_with_no_place_at_the_head() {
+        let then = one("a.go", &[(10, "+check()\n+log()\n")]);
+        let now = one("a.go", &[(10, "+check()\n")]);
+        let since = since_review(&then, &now);
+        assert_eq!(since[0].lines, 1);
+        assert!(since[0].new_lines.is_empty());
+    }
+
+    #[test]
+    fn repeated_lines_are_matched_in_order() {
+        let then = one("a.go", &[(1, "+}\n+a\n+}\n")]);
+        let now = one("a.go", &[(1, "+}\n+a\n+b\n+}\n")]);
+        assert_eq!(since_review(&then, &now)[0].new_lines, vec![[3, 3]]);
+    }
+
+    #[test]
+    fn new_lines_come_as_runs_and_a_rename_alone_is_no_change() {
+        let then = one("a.go", &[(1, "+a\n")]);
+        let now = one("a.go", &[(1, "+a\n+b\n+c\n x\n+d\n")]);
+        assert_eq!(since_review(&then, &now)[0].new_lines, vec![[2, 3], [5, 5]]);
+        let renamed = parse("diff --git a/x.go b/y.go\nsimilarity index 100%\n");
+        assert_eq!(since_review(&renamed, &[]), Vec::new());
+    }
+
+    #[test]
+    fn a_file_on_one_side_only_counts_all_its_lines() {
+        let then = one("gone.go", &[(1, "+a\n-b\n")]);
+        let now = one("new.go", &[(5, "+c\n")]);
+        let since = since_review(&then, &now);
+        let lines: Vec<(&str, usize)> = since.iter().map(|s| (s.path.as_str(), s.lines)).collect();
+        assert_eq!(lines, vec![("new.go", 1), ("gone.go", 2)]);
+        assert_eq!(since[0].new_lines, vec![[5, 5]]);
     }
 }
