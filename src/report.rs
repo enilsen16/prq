@@ -39,13 +39,7 @@ impl Outcome {
 
 /// True when two diffs change the same lines in the same files.
 pub fn same_change(a: &[FileDiff], b: &[FileDiff]) -> bool {
-    let lines = |d: &[FileDiff]| -> BTreeMap<String, (Vec<String>, Vec<String>)> {
-        d.iter()
-            .filter(|f| !f.added.is_empty() || !f.removed.is_empty())
-            .map(|f| (f.path.clone(), (f.added.clone(), f.removed.clone())))
-            .collect()
-    };
-    lines(a) == lines(b)
+    diff::since_review(a, b).is_empty()
 }
 
 /// A merged pull request that might fix or revert an earlier one.
