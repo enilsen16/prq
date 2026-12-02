@@ -162,4 +162,4 @@ release-plz update    # bumps the version in Cargo.toml and writes CHANGELOG.md
 git commit -am "Release prq vX.Y.Z" && git push
 ```
 
-On each push to `main`, the `Release-plz` workflow tags a version that has no tag yet as `vX.Y.Z` and opens its GitHub release. It builds no binaries: install from the checkout with `mise run install`. A commit message that does not follow Conventional Commits counts as a patch bump. For a larger bump, run `release-plz set-version prq@X.Y.Z` instead of `release-plz update`.
+On each push to `main`, the `Release-plz` workflow tags a version that has no tag yet as `vX.Y.Z` and opens its GitHub release. A second job then builds prq on macOS and attaches `prq-vX.Y.Z-aarch64-apple-darwin.tar.gz` and its `.sha256` to the release. A commit message that does not follow Conventional Commits counts as a patch bump. For a larger bump, run `release-plz set-version prq@X.Y.Z` instead of `release-plz update`.
