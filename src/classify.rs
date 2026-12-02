@@ -199,6 +199,13 @@ pub struct Pr {
     /// the base moved the head since then. Read only for PRs the viewer would re-review.
     #[serde(skip)]
     pub same_change_as: Option<String>,
+    /// The files whose change against the base differs from the one the viewer reviewed.
+    /// Read on GitHub re-reviews, and left out when a diff cannot be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_review: Option<Vec<crate::diff::Since>>,
+    /// How this round's threads fared since the review. Set with `since_review` when the PR has threads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads_since_review: Option<ThreadsSince>,
     /// When the head commit was made. Empty when the forge does not say.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub head_committed_at: String,
@@ -438,13 +445,6 @@ pub struct Item {
     /// Link to the diff between that commit and the head.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compare: Option<String>,
-    /// The files whose change against the base differs from the one the viewer reviewed.
-    /// Read on GitHub re-reviews, and left out when a diff cannot be read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub since_review: Option<Vec<crate::diff::Since>>,
-    /// How this round's threads fared since the review. Set with `since_review` when the PR has threads.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub threads_since_review: Option<ThreadsSince>,
     /// The head's checks have finished, so nobody is still pushing or waiting on them.
     /// Set by `facts::apply`, because it needs the clock and the settings.
     pub settled: bool,
@@ -617,6 +617,19 @@ pub fn not_ready(p: &Pr) -> Vec<&'static str> {
     blockers(p).into_iter().map(|b| b.code).collect()
 }
 
+/// The commit a GitHub re-review of the PR would start from, when the PR's base is known.
+pub fn rereview_commit(p: &Pr, me: &str) -> Option<String> {
+    if p.forge != Forge::Github || p.base.is_empty() {
+        return None;
+    }
+    let it = classify(p.clone(), me);
+    if it.turn == Turn::Rereview {
+        it.last_reviewed_sha
+    } else {
+        None
+    }
+}
+
 /// Decides whose turn a PR is from GitHub state alone, as seen by `me`.
 pub fn classify(pr: Pr, me: &str) -> Item {
     let mut last_reviewed_sha = None;
@@ -691,8 +704,6 @@ pub fn classify(pr: Pr, me: &str) -> Item {
         reason,
         last_reviewed_sha,
         compare,
-        since_review: None,
-        threads_since_review: None,
         settled: false,
         stack_below: None,
         stack_bottom: None,
@@ -1193,6 +1204,31 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn only_a_github_re_review_with_a_known_base_has_its_diffs_read() {
+        let moved = |forge| Pr {
+            forge,
+            base: "main".into(),
+            reviews: rev(ME, "old"),
+            ..pr("peer")
+        };
+        assert_eq!(
+            rereview_commit(&moved(Forge::Github), ME).as_deref(),
+            Some("old")
+        );
+        let at_head = Pr {
+            reviews: rev(ME, HEAD),
+            ..moved(Forge::Github)
+        };
+        assert_eq!(rereview_commit(&at_head, ME), None);
+        let no_base = Pr {
+            base: String::new(),
+            ..moved(Forge::Github)
+        };
+        assert_eq!(rereview_commit(&no_base, ME), None);
+        assert_eq!(rereview_commit(&moved(Forge::Bitbucket), ME), None);
     }
 
     #[test]

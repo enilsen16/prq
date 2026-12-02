@@ -432,12 +432,8 @@ pub fn build(log: &str, rules: &Rules, limit: usize) -> Result<Report, String> {
         .filter(|e| outcomes.get(&e.url).is_some_and(|o| !o.unchanged()))
         .collect();
     let same = crate::parallel::parallel_map(&moved, 8, |e| {
-        let (owner, name, number) = parse_ref(&e.url, "").ok()?;
         let base = &outcomes.get(&e.url)?.base;
-        let then = crate::github::fetch_diff_at(&owner, &name, base, &e.head)
-            .files()
-            .ok()?;
-        let now = fetch_diff(&owner, &name, number).files().ok()?;
+        let (then, now) = crate::github::change_then_and_now(&e.url, base, &e.head)?;
         Some((e.url.clone(), same_change(&then, &now)))
     });
     for (url, same) in same.into_iter().flatten().flatten() {
