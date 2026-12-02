@@ -154,3 +154,12 @@ mise x -- cargo fmt --check
 ```
 
 The classifier, the diff reader, the watch rules and the verdict are pure functions with unit tests. Test fixtures are synthetic.
+
+## Release
+
+```sh
+release-plz update    # bumps the version in Cargo.toml and writes CHANGELOG.md
+git commit -am "Release prq vX.Y.Z" && git push
+```
+
+On each push to `main`, the `Release-plz` workflow tags a version that has no tag yet as `vX.Y.Z` and opens its GitHub release. It builds no binaries: install from the checkout with `mise run install`. A commit message that does not follow Conventional Commits counts as a patch bump. For a larger bump, run `release-plz set-version prq@X.Y.Z` instead of `release-plz update`.

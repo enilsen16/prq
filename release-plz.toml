@@ -1,0 +1,3 @@
+[workspace]
+# prq is never published to crates.io, so the last release is read from the git tags.
+git_only = true
