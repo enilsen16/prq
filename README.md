@@ -2,7 +2,7 @@
 
 `prq` tells a coding agent whose turn each pull request is and what a pull request changes.
 
-It is made for tools, not for people. Each command answers one question, prints JSON on stdout, and exits. `prq --help` describes every command and every output field, so an agent needs no other instructions.
+It is made for tools, not for people. Each command answers one question, prints JSON on stdout, and exits. `prq --help` describes every command and every output field, so an agent needs no other instructions. An error goes to stderr as one `prq: <message>` line, with exit status 1. A refused `prq approve` exits with status 2. `prq list` puts its warnings, such as a named pull request that is closed, in the JSON `warnings` list.
 
 ## What it does
 
@@ -12,7 +12,7 @@ It is made for tools, not for people. Each command answers one question, prints 
 - **How review is going:** `prq stats` reports hours to first review and to approval, review traffic per pull request, and open pull requests behind a change request.
 - **What could be approved:** `prq run --once` records a verdict for each open team pull request in a log. It approves nothing.
 
-`prq` reads GitHub through the `gh` CLI and Bitbucket Cloud through the `bb` CLI. Every command is read-only except `prq approve`, which approves one GitHub pull request and only with `--yes`.
+`prq` reads GitHub through the `gh` CLI and Bitbucket Cloud through the `bb` CLI. Every command is read-only except `prq approve`, which approves one GitHub pull request and only with `--yes`. In a Claude Code or Codex session, `prq approve` also needs `PRQ_AGENT_APPROVE=1`.
 
 ## Install
 
@@ -41,6 +41,7 @@ PRQ_TEAM = "login1,login2"
 | `PRQ_BITBUCKET_REPOS` | Bitbucket repositories, as `workspace/repo`. Without it, Bitbucket is not read. |
 | `PRQ_BITBUCKET_TEAM` | Bitbucket account IDs that count as the team. |
 | `PRQ_GATED_TEAMS` | Team slugs whose review gates a pull request. See Units. |
+| `PRQ_BOT_PATTERN` | A regex. Logins that match it count as bots, next to GitHub Apps. |
 | `PRQ_WATCH_FILE` | Your watch rules. See below. |
 | `PRQ_SHADOW_LOG` | The log that `prq run` appends to. |
 | `AWS_BEARER_TOKEN_BEDROCK` | The key for the judge model. Only `run`, `shadow replay` and `judge` use it. |
@@ -74,6 +75,10 @@ Each item has a `turn`, and `waitingOn` says who acts.
 
 On `re-review`, `lastReviewedSha` and `compare` point at the diff since your last review.
 
+Open review threads are the author's turn. When open threads are all that holds a pull request and the author wrote the last comment on each one, the turn is `re-review` with `reasonCode: threads-answered`.
+
+A bot that replies after a person does not take the last word: the thread still waits on whoever the person's comment was for. GitHub Apps count as bots, and so do logins that match `PRQ_BOT_PATTERN`.
+
 A head that moved only by a rebase or a merge of the base is not a re-review. When the change against the base is the same as at your last review, the turn is `approve` with `reasonCode: rebased`. `prq` reads two diffs for each re-review to check this. When a diff cannot be read, the turn stays `re-review`. When the change differs, `sinceReview` lists the files that differ, with `newLines`: the runs of head lines you have not seen. Unlike `compare`, it stays correct after a rebase. When the pull request has review threads, `threadsSinceReview` sorts the open threads and the threads resolved in this round. It names the threads that have nothing new near them. A resolved thread there was resolved without a change near it.
 
 When the shadow log has a line for a pull request's head, the item carries it as `shadow: {verdict, reasons}`. A caller can then take the `needs-human` pull requests first.
@@ -92,6 +97,8 @@ prq list --units --gated-teams core,infra
 - `gatedTeams` names the teams of `--gated-teams` that were asked for a review or have a member among the reviewers. Team members are read from GitHub on each run, and a team that cannot be read stops the run.
 
 Each item also carries `freshReviewers`, `waitsOnApproval`, `threadsWaitingOnMe` and `gatedTeams`. `threadsWaitingOnMe` counts unresolved review threads whose last comment is by a person other than you. It is a fact only and does not change the turn.
+
+On other people's pull requests, `threadsWaitingOnAuthor` counts the unresolved threads that wait on the author, and `threadsAnsweredByAuthor` counts the ones where the author wrote last.
 
 A merge from the base or from a lower pull request of a stack is not new work: it does not make a reviewer's last review stale, and it does not restart the wait after a nudge.
 
@@ -114,7 +121,7 @@ For each pull request:
 
 A `not-ready` pull request is read too. Its log line keeps the blockers as `reasons` and adds `risk`, the `needs-human` codes that wait behind them. `prq list` shows both in `shadow`, so a caller can order blocked pull requests by what they change.
 
-`prq shadow replay --since DATE` runs the same steps over merged pull requests. `prq shadow report` compares a log's verdicts with what people did afterwards.
+`prq shadow replay --since DATE` runs the same steps over merged pull requests. `prq shadow report` compares a log's verdicts with what people did afterwards. It scores each pull request on its first `would-approve` head, and a head that only a rebase moved does not count as a code change.
 
 The judge is off until the watch file has a `[judge]` section, and with the judge off no pull request gets `would-approve`. The model and the questions are settings, see `watch.example.toml`.
 
