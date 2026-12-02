@@ -48,6 +48,8 @@ PRQ_TEAM = "login1,login2"
 
 Each setting also has a flag. Run `prq --help` for the list.
 
+`prq --version` prints `{version, commit, dirty}`: the git SHA the build came from, and whether tracked files had edits. A caller can compare `commit` with the checkout's HEAD to find a stale install.
+
 ## Use
 
 ```sh

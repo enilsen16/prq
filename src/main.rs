@@ -31,6 +31,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 
 const USAGE: &str = "usage: prq <command> [flags]
+       prq --version   {version, commit: the git SHA it was built from | null, dirty: bool}
 
 Tells a tool whose turn each open pull request is. Read-only. Output is JSON on stdout.
 
@@ -520,6 +521,16 @@ fn judge_file(rules: &watch::Rules, path: &str) -> Result<JudgeOut, String> {
     Ok(out)
 }
 
+/// The build's version and the commit it came from. `dirty` means tracked files had edits.
+fn version_json() -> serde_json::Value {
+    let commit = env!("PRQ_COMMIT");
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": (!commit.is_empty()).then_some(commit),
+        "dirty": env!("PRQ_DIRTY") == "true",
+    })
+}
+
 fn print_warnings(warnings: &[String]) {
     for w in warnings {
         eprintln!("{}", serde_json::json!({ "warning": w }));
@@ -647,7 +658,7 @@ fn run() -> Result<(), Failure> {
             .filter(|v| !v.is_empty()),
     };
     let mut append = None::<String>;
-    let mut help = false;
+    let (mut help, mut version) = (false, false);
     // Every error up to here is the caller's to fix: a flag, an argument or a setting.
     let parsed = (|| -> Result<(), String> {
         if let Ok(v) = std::env::var("PRQ_ROUND_CAP") {
@@ -740,6 +751,10 @@ fn run() -> Result<(), Failure> {
                     help = true;
                     return Ok(());
                 }
+                "-V" | "--version" => {
+                    version = true;
+                    return Ok(());
+                }
                 other
                     if ["pr", "approve", "describe"].contains(&cmd.as_str())
                         && pr_ref.is_none()
@@ -786,6 +801,10 @@ fn run() -> Result<(), Failure> {
     parsed.map_err(Failure::usage)?;
     if help {
         println!("{USAGE}");
+        return Ok(());
+    }
+    if version {
+        println!("{}", version_json());
         return Ok(());
     }
     if cmd == "approve" {
@@ -1243,9 +1262,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_named, approve_refusal, missing_named};
+    use super::{add_named, approve_refusal, missing_named, version_json};
     use crate::classify::{Forge, Pr};
     use std::collections::HashSet;
+
+    #[test]
+    fn the_version_names_the_build_commit() {
+        let v = version_json();
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        let commit = v["commit"].as_str().expect("built inside the git checkout");
+        assert_eq!(commit.len(), 40, "a full SHA: {commit}");
+        assert!(v["dirty"].is_boolean());
+    }
 
     fn pr(url: &str, forge: Forge) -> Pr {
         Pr {
