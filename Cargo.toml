@@ -2,6 +2,7 @@
 name = "prq"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Tells coding agents what a pull request changes and whose turn it is."
 
 [dependencies]
