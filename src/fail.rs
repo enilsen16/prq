@@ -68,10 +68,20 @@ impl Failure {
             (Code::Auth, "set AWS_BEARER_TOKEN_BEDROCK")
         } else if throttled
             || matches!(status, Some(408 | 429 | 500 | 502 | 503 | 504))
-            || ["timed out", "connection reset", "connection refused"]
-                .iter()
-                .any(|w| m.contains(w))
-            || m.contains("could not resolve host")
+            // gh and Go word a network that is down or still coming up in these ways.
+            || [
+                "timed out",
+                "timeout",
+                "connection reset",
+                "connection refused",
+                "could not resolve host",
+                "no such host",
+                "error connecting to",
+                "network is unreachable",
+                "no route to host",
+            ]
+            .iter()
+            .any(|w| m.contains(w))
         {
             (Code::Retry, "try again in a few minutes")
         } else if matches!(status, Some(401 | 403))
@@ -157,6 +167,20 @@ mod tests {
         assert_eq!(code("bb api /pullrequests: HTTP 429"), Code::Retry);
         assert_eq!(code("gh api: dial tcp: i/o timed out"), Code::Retry);
         assert!(Failure::from_message("gh api: HTTP 503").retryable);
+    }
+
+    #[test]
+    fn a_network_that_is_not_up_yet_is_retry() {
+        for m in [
+            "gh api: error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com",
+            "gh api: dial tcp: lookup api.github.com: no such host",
+            "gh api: dial tcp 140.82.112.6:443: connect: network is unreachable",
+            "gh api: dial tcp 140.82.112.6:443: connect: no route to host",
+            "gh api: dial tcp 140.82.112.6:443: i/o timeout",
+            "gh api: net/http: TLS handshake timeout",
+        ] {
+            assert_eq!(code(m), Code::Retry, "{m}");
+        }
     }
 
     #[test]
