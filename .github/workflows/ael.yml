@@ -3,9 +3,10 @@ name: AEL
 # Checks the code against the layers in `.ael/`. A trial: if it never catches
 # anything worth stopping a PR for, delete `.ael/`, the skills and this file.
 #
-# `.ael/` is read-only for a pull request: a PR that edits it fails with exit 3,
-# so an agent cannot weaken a rule to make the check pass. Add the
-# `ael-spec-change` label to a PR that changes the spec on purpose.
+# `.ael/` is read-only: a push or PR that edits it fails with exit 3, so an
+# agent cannot weaken a rule to make the check pass. To change the spec on
+# purpose, put `[ael-spec-change]` in the head commit message (or, on a PR,
+# add the `ael-spec-change` label).
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
@@ -20,7 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       AEL_NO_DAEMON: "1"
-      AEL_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD' }}
+      # A push is checked against where main was before it; a PR against its base.
+      AEL_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || 'HEAD' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -32,5 +34,5 @@ jobs:
       - run: npm i -g @0xff-ai/ael@0.2.0
       - name: ael check
         env:
-          ACCEPT: ${{ contains(github.event.pull_request.labels.*.name, 'ael-spec-change') && '--yes' || '' }}
+          ACCEPT: ${{ (contains(github.event.pull_request.labels.*.name, 'ael-spec-change') || contains(github.event.head_commit.message, '[ael-spec-change]')) && '--yes' || '' }}
         run: ael check $ACCEPT
