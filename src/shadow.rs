@@ -1,7 +1,7 @@
 //! The shadow approver: works out what it would do with each pull request and
 //! writes that down. It never acts on GitHub.
 
-use crate::classify::{self, Forge, Pr};
+use crate::classify::{self, Forge, Note, Pr};
 use crate::diff;
 use crate::github::{fetch_diff, parse_ref, DiffFetch};
 use crate::judge::{Answers, Asked, Judge};
@@ -91,16 +91,6 @@ pub fn head_key(url: &str, head: &str) -> String {
 /// those pull requests out before it reads their details.
 pub fn settled(log: &str) -> Result<HashSet<String>, String> {
     Ok(seen(&read_log(&read_optional(log)?)))
-}
-
-/// What the shadow log says about one head, for callers that list pull requests.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Note {
-    pub verdict: String,
-    pub reasons: Vec<String>,
-    /// Only on a not-ready head whose diff was read. An empty list means nothing but the blockers stands in the way.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub risk: Option<Vec<String>>,
 }
 
 /// What an earlier not-ready line learned from the diff of each head. The diff

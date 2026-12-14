@@ -599,7 +599,7 @@ fn finish(
     item: Item,
     settings: &facts::Settings,
     me: &str,
-    verdicts: &std::collections::HashMap<String, shadow::Note>,
+    verdicts: &std::collections::HashMap<String, classify::Note>,
 ) -> Item {
     let mut items = [item];
     facts::apply(&mut items, settings, me, time::now_secs());

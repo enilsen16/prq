@@ -412,6 +412,16 @@ impl Turn {
     }
 }
 
+/// What the shadow log says about one head, for callers that list pull requests.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Note {
+    pub verdict: String,
+    pub reasons: Vec<String>,
+    /// Only on a not-ready head whose diff was read. An empty list means nothing but the blockers stands in the way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<Vec<String>>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Item {
@@ -473,7 +483,7 @@ pub struct Item {
     pub gated_teams: Vec<String>,
     /// What the shadow log says about this head, when it has a line for it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub shadow: Option<crate::shadow::Note>,
+    pub shadow: Option<Note>,
     /// Where the PR stands in the viewer's review queue: new, updated, or why it is
     /// skipped (wip, claimed, seen, settling, capped). Set on other people's open PRs.
     #[serde(skip_serializing_if = "Option::is_none")]
