@@ -1,6 +1,7 @@
 //! The values a change carries inside function bodies: a number or string that
 //! changed in place, error names, and strings that look like keys or flags.
 
+use crate::shared::clip;
 use regex::Regex;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -91,16 +92,6 @@ fn is_comment(line: &str) -> bool {
     ["//", "#", "*", "/*", "--"]
         .iter()
         .any(|c| t.starts_with(c))
-}
-
-fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    s.chars()
-        .take(max - 1)
-        .chain(std::iter::once('…'))
-        .collect()
 }
 
 /// The line with every literal replaced by a mark, and the literals in order.

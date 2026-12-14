@@ -1,8 +1,12 @@
 //! Compares shadow verdicts with what people did with the same pull requests.
 
 use crate::diff::{self, FileDiff};
-use crate::github::{fetch_diff, fetch_laters, fetch_outcomes, parse_ref, DiffFetch};
+use crate::github::{
+    fetch_diff, graphql, parse_ref, plain_name, search_pages, DiffFetch, MAX_PAGES,
+};
+use crate::parallel::parallel_map;
 use crate::shadow::{read_log, Logged};
+use crate::time::format_utc;
 use crate::watch::Rules;
 use serde::Serialize;
 use serde_json::Value;
@@ -180,6 +184,90 @@ fn telling(line: &str) -> Option<&str> {
 /// the same code file. A fix that only adds lines elsewhere in a shared file was
 /// not caused by the original, as far as the diffs can show. Tests and docs do
 /// not count: fixture lines repeat, and a reworked test alone is not a defect.
+const OUTCOME_FIELDS: &str = "number title url createdAt mergedAt baseRefName author{login} \
+commits(last:100){nodes{commit{oid}}} \
+reviews(first:100,states:[APPROVED]){nodes{submittedAt author{login __typename}}} \
+timelineItems(itemTypes:[READY_FOR_REVIEW_EVENT],last:1){nodes{... on ReadyForReviewEvent{createdAt}}} \
+files(first:100){nodes{path}}";
+
+type Target<'a> = (&'a Logged, String, String, u64);
+
+/// Asks for up to ten pull requests per GraphQL call, a few calls at a time. A
+/// failed call is split in half and asked again, so one bad entry costs only itself.
+pub fn fetch_outcomes(entries: &[Logged]) -> HashMap<String, Outcome> {
+    let targets: Vec<Target> = entries
+        .iter()
+        .filter_map(|e| {
+            let (o, r, n) = parse_ref(&e.url, "").ok()?;
+            (plain_name(&o) && plain_name(&r)).then_some((e, o, r, n))
+        })
+        .collect();
+    let batches: Vec<&[Target]> = targets.chunks(10).collect();
+    parallel_map(&batches, 4, |b| outcomes_of(b))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+}
+
+fn outcomes_of(batch: &[Target]) -> Vec<(String, Outcome)> {
+    let parts: String = batch
+        .iter()
+        .enumerate()
+        .map(|(i, (_, o, r, n))| {
+            format!("p{i}: repository(owner:\"{o}\",name:\"{r}\"){{pullRequest(number:{n}){{{OUTCOME_FIELDS}}}}} ")
+        })
+        .collect();
+    match graphql::<Value>(&["-f", &format!("query=query{{{parts}}}")]) {
+        Ok(data) => batch
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (e, o, r, _))| {
+                let node = &data[format!("p{i}")]["pullRequest"];
+                node.is_object()
+                    .then(|| (e.url.clone(), outcome(&format!("{o}/{r}"), node, &e.head)))
+            })
+            .collect(),
+        Err(_) if batch.len() > 1 => {
+            let (a, b) = batch.split_at(batch.len() / 2);
+            let mut out = outcomes_of(a);
+            out.extend(outcomes_of(b));
+            out
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Merged pull requests that could be follow-ups, per repo, over the judged
+/// window plus the follow-up days. Returns true when a scan hit its page cap.
+pub fn fetch_laters(
+    outcomes: &HashMap<String, Outcome>,
+) -> Result<(HashMap<String, Vec<Later>>, bool), String> {
+    let mut windows: HashMap<String, (i64, i64)> = HashMap::new();
+    for o in outcomes.values() {
+        if let Some(m) = o.merged_at {
+            let w = windows.entry(o.repo.clone()).or_insert((m, m));
+            w.0 = w.0.min(m);
+            w.1 = w.1.max(m);
+        }
+    }
+    let mut laters = HashMap::new();
+    let mut capped = false;
+    for (repo, (from, to)) in windows {
+        let day = |t: i64| format_utc(t)[..10].to_string();
+        let q = format!(
+            "repo:{repo} is:pr is:merged merged:{}..{}",
+            day(from),
+            day(to + FOLLOW_UP_DAYS * 86_400)
+        );
+        let fields = "number title url mergedAt files(first:100){nodes{path}}";
+        let (nodes, hit_cap) = search_pages::<Value>(&q, fields, 50, MAX_PAGES, usize::MAX)?;
+        capped |= hit_cap;
+        laters.insert(repo, nodes.iter().filter_map(later).collect());
+    }
+    Ok((laters, capped))
+}
+
 #[cfg(test)]
 fn reworks(original: &[FileDiff], later: &[FileDiff], rules: &Rules) -> bool {
     !reworked(original, later, rules).is_empty()

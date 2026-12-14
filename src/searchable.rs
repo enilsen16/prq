@@ -19,7 +19,7 @@ struct Entry {
 type Table = BTreeMap<String, Entry>;
 
 fn path() -> String {
-    crate::shadow::state_file("searchable.json")
+    crate::shared::state_file("searchable.json")
 }
 
 fn now() -> u64 {

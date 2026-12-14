@@ -3,14 +3,10 @@
 use crate::classify::{Comment, Forge, OwnCommit, Pr, Reply, Review, Spot};
 use crate::diff;
 use crate::parallel::parallel_map;
-use crate::report;
 use crate::searchable;
-use crate::shadow::Logged;
-use crate::time::format_utc;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::process::Command;
 
 /// GitHub takes about three times as long to work out `mergeStateStatus` as all
@@ -340,7 +336,7 @@ pub fn gh(args: &[&str]) -> Result<String, String> {
 }
 
 /// Runs one GraphQL call and returns its `data`, typed or as a `Value`.
-fn graphql<T: DeserializeOwned>(args: &[&str]) -> Result<T, String> {
+pub(crate) fn graphql<T: DeserializeOwned>(args: &[&str]) -> Result<T, String> {
     let mut full = vec!["api", "graphql"];
     full.extend(args);
     let resp: Response<T> =
@@ -350,12 +346,12 @@ fn graphql<T: DeserializeOwned>(args: &[&str]) -> Result<T, String> {
 }
 
 /// The most pages a scan for follow-up pull requests reads.
-const MAX_PAGES: usize = 10;
+pub(crate) const MAX_PAGES: usize = 10;
 
 /// Pages through a pull request search, `first` nodes a page, until it ends,
 /// `limit` nodes are in, or `max_pages` pages are read. True means the page cap
 /// stopped it with more left.
-fn search_pages<T: DeserializeOwned>(
+pub(crate) fn search_pages<T: DeserializeOwned>(
     q: &str,
     fields: &str,
     first: u32,
@@ -984,98 +980,10 @@ pub fn search_authors(
 }
 
 /// GitHub names go into the query text, so anything but a plain name is refused.
-fn plain_name(s: &str) -> bool {
+pub(crate) fn plain_name(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-}
-
-const OUTCOME_FIELDS: &str = "number title url createdAt mergedAt baseRefName author{login} \
-commits(last:100){nodes{commit{oid}}} \
-reviews(first:100,states:[APPROVED]){nodes{submittedAt author{login __typename}}} \
-timelineItems(itemTypes:[READY_FOR_REVIEW_EVENT],last:1){nodes{... on ReadyForReviewEvent{createdAt}}} \
-files(first:100){nodes{path}}";
-
-type Target<'a> = (&'a Logged, String, String, u64);
-
-/// Asks for up to ten pull requests per GraphQL call, a few calls at a time. A
-/// failed call is split in half and asked again, so one bad entry costs only itself.
-pub fn fetch_outcomes(entries: &[Logged]) -> HashMap<String, report::Outcome> {
-    let targets: Vec<Target> = entries
-        .iter()
-        .filter_map(|e| {
-            let (o, r, n) = parse_ref(&e.url, "").ok()?;
-            (plain_name(&o) && plain_name(&r)).then_some((e, o, r, n))
-        })
-        .collect();
-    let batches: Vec<&[Target]> = targets.chunks(10).collect();
-    parallel_map(&batches, 4, |b| outcomes_of(b))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .collect()
-}
-
-fn outcomes_of(batch: &[Target]) -> Vec<(String, report::Outcome)> {
-    let parts: String = batch
-        .iter()
-        .enumerate()
-        .map(|(i, (_, o, r, n))| {
-            format!("p{i}: repository(owner:\"{o}\",name:\"{r}\"){{pullRequest(number:{n}){{{OUTCOME_FIELDS}}}}} ")
-        })
-        .collect();
-    match graphql::<Value>(&["-f", &format!("query=query{{{parts}}}")]) {
-        Ok(data) => batch
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (e, o, r, _))| {
-                let node = &data[format!("p{i}")]["pullRequest"];
-                node.is_object().then(|| {
-                    (
-                        e.url.clone(),
-                        report::outcome(&format!("{o}/{r}"), node, &e.head),
-                    )
-                })
-            })
-            .collect(),
-        Err(_) if batch.len() > 1 => {
-            let (a, b) = batch.split_at(batch.len() / 2);
-            let mut out = outcomes_of(a);
-            out.extend(outcomes_of(b));
-            out
-        }
-        Err(_) => Vec::new(),
-    }
-}
-
-/// Merged pull requests that could be follow-ups, per repo, over the judged
-/// window plus the follow-up days. Returns true when a scan hit its page cap.
-pub fn fetch_laters(
-    outcomes: &HashMap<String, report::Outcome>,
-) -> Result<(HashMap<String, Vec<report::Later>>, bool), String> {
-    let mut windows: HashMap<String, (i64, i64)> = HashMap::new();
-    for o in outcomes.values() {
-        if let Some(m) = o.merged_at {
-            let w = windows.entry(o.repo.clone()).or_insert((m, m));
-            w.0 = w.0.min(m);
-            w.1 = w.1.max(m);
-        }
-    }
-    let mut laters = HashMap::new();
-    let mut capped = false;
-    for (repo, (from, to)) in windows {
-        let day = |t: i64| format_utc(t)[..10].to_string();
-        let q = format!(
-            "repo:{repo} is:pr is:merged merged:{}..{}",
-            day(from),
-            day(to + report::FOLLOW_UP_DAYS * 86_400)
-        );
-        let fields = "number title url mergedAt files(first:100){nodes{path}}";
-        let (nodes, hit_cap) = search_pages::<Value>(&q, fields, 50, MAX_PAGES, usize::MAX)?;
-        capped |= hit_cap;
-        laters.insert(repo, nodes.iter().filter_map(report::later).collect());
-    }
-    Ok((laters, capped))
 }
 
 #[cfg(test)]

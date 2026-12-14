@@ -1,8 +1,8 @@
 //! Watch rules: which changed files and lines make a pull request worth a look.
 
-use crate::clip;
 use crate::diff::FileDiff;
 use crate::judge::{Judge, JudgeConfig, Question};
+use crate::shared::clip;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 

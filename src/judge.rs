@@ -1,7 +1,7 @@
 //! Asks one model a fixed set of yes-or-no questions about a diff. The answer
 //! is a fact for the verdict, never the verdict itself.
 
-use crate::clip;
+use crate::shared::clip;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

@@ -13,6 +13,7 @@ mod parallel;
 mod report;
 mod searchable;
 mod shadow;
+mod shared;
 mod stack;
 mod stats;
 mod summary;
@@ -28,6 +29,7 @@ use github::{
     parse_ref, search_authors, team_members, DiffFetch, HEAD_FIELDS, ID_FIELDS,
 };
 use serde::Serialize;
+use shared::to_json;
 use std::collections::HashSet;
 
 const USAGE: &str = "usage: prq <command> [flags]
@@ -290,14 +292,6 @@ fn load_gated(org: &str, slugs: &str, settings: &mut facts::Settings) -> Result<
     Ok(())
 }
 
-/// Cuts `s` to at most `n` characters, marking a cut with an ellipsis.
-pub(crate) fn clip(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        return s.to_string();
-    }
-    s.chars().take(n - 1).chain(std::iter::once('…')).collect()
-}
-
 #[derive(Serialize)]
 struct Approval<'a> {
     approved: bool,
@@ -535,10 +529,6 @@ fn print_warnings(warnings: &[String]) {
     for w in warnings {
         eprintln!("{}", serde_json::json!({ "warning": w }));
     }
-}
-
-fn to_json<T: Serialize>(v: &T) -> Result<String, String> {
-    serde_json::to_string(v).map_err(|e| e.to_string())
 }
 
 /// Why `approve` will not touch this reference, if it will not. Approving is GitHub only.
@@ -1102,7 +1092,7 @@ fn run() -> Result<(), Failure> {
         prs.sort_by(|a, b| b.created.cmp(&a.created));
         prs.truncate(limit);
         print_warnings(&warnings);
-        let path = log.unwrap_or_else(|| shadow::state_file("replay.jsonl"));
+        let path = log.unwrap_or_else(|| shared::state_file("replay.jsonl"));
         let summary = shadow::batch(prs, &rules, false, &path, "replay")?;
         println!("{}", to_json(&summary)?);
         return Ok(());

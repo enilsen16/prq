@@ -5,6 +5,7 @@ use crate::classify::{self, Forge, Pr};
 use crate::diff;
 use crate::github::{fetch_diff, parse_ref, DiffFetch};
 use crate::judge::{Answers, Asked, Judge};
+use crate::shared::{state_file, to_json};
 use crate::time::{format_utc, now_secs};
 use crate::verdict::{decide, risk, rule_reasons, DiffState, Facts, JudgeState, Verdict};
 use crate::watch::Rules;
@@ -373,11 +374,6 @@ pub fn log_path(explicit: Option<String>) -> String {
         .unwrap_or_else(|| state_file("shadow.jsonl"))
 }
 
-pub fn state_file(name: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    format!("{home}/.local/state/prq/{name}")
-}
-
 /// Read from the environment only, so the key never sits in a file or a process list.
 pub fn bedrock_token(rules: &Rules) -> Result<String, String> {
     if rules.judge.is_none() {
@@ -477,7 +473,7 @@ pub fn batch(
                 }
             }
         };
-        let written = crate::to_json(&line).and_then(|text| {
+        let written = to_json(&line).and_then(|text| {
             writeln!(file.lock().unwrap(), "{text}").map_err(|e| format!("cannot write {log}: {e}"))
         });
         match written {
